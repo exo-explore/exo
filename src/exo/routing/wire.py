@@ -15,6 +15,7 @@ matches them; its docstring says what to do.
 """
 
 import os
+import re
 from collections.abc import Callable, Mapping
 from importlib import import_module
 from importlib.metadata import PackageNotFoundError, version
@@ -46,6 +47,17 @@ BUILD_ID_ENV: Final = "EXO_BUILD_ID"
 # missing: the release bundle carries the modules but not their metadata
 _VERSION_MODULES: Final = {"mlx": "mlx.core", "mlx-lm": "mlx_lm"}
 
+# Git builds of MLX stamp the wall-clock build date into the version (for example,
+# ``0.32.4.dev20261030+36969c09``), so two machines building the same revision on different days
+# would otherwise disagree on ``build_id``. Strip that ephemeral YYYYMMDD stamp when a local
+# revision suffix (``+<rev>``) already pins the exact commit; keep commit-count ``.devN`` stamps
+# (such as mlx-lm's setuptools-scm versions) and hashless nightlies intact.
+_DEV_BUILD_DATE_RE: Final = re.compile(r"\.dev\d{8}(?=\+[0-9A-Za-z])")
+
+
+def _normalize_version(raw: str) -> str:
+    return _DEV_BUILD_DATE_RE.sub("", raw)
+
 
 def _installed(
     distribution: str,
@@ -53,7 +65,7 @@ def _installed(
     load_module: Callable[[str], ModuleType] = import_module,
 ) -> str:
     try:
-        return metadata_version(distribution)
+        return _normalize_version(metadata_version(distribution))
     except PackageNotFoundError:
         pass
     try:
@@ -61,7 +73,7 @@ def _installed(
     except ImportError:
         return "none"
     found: object = getattr(module, "__version__", None)
-    return found if isinstance(found, str) and found else "none"
+    return _normalize_version(found) if isinstance(found, str) and found else "none"
 
 
 def build_id(environ: Mapping[str, str] = os.environ) -> str:
