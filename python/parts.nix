@@ -74,69 +74,14 @@ let
       buildSystemsOverlay = final: prev:
         lib.optionalAttrs isDarwin
           {
-            mlx = prev.mlx.overrideAttrs (old:
-              let
-                # Static dependencies included directly during compilation
-                gguf-tools = pkgs.fetchFromGitHub {
-                  owner = "antirez";
-                  repo = "gguf-tools";
-                  rev = "8fa6eb65236618e28fd7710a0fba565f7faa1848";
-                  hash = "sha256-15FvyPOFqTOr5vdWQoPnZz+mYH919++EtghjozDlnSA=";
-                };
-
-                metal_cpp = pkgs.fetchzip {
-                  url = "https://developer.apple.com/metal/cpp/files/metal-cpp_26.zip";
-                  hash = "sha256-7n2eI2lw/S+Us6l7YPAATKwcIbRRpaQ8VmES7S8ZjY8=";
-                };
-
-                nanobind = pkgs.fetchFromGitHub {
-                  owner = "wjakob";
-                  repo = "nanobind";
-                  rev = "v3.1.0";
-                  hash = "sha256-k7TIsx+BcOaZKC01cMs4ZqCWG2uWbx1TkilbMq1qkdI=";
-                  fetchSubmodules = true;
-                };
-              in
-              {
-                nativeBuildInputs = (old.nativeBuildInputs or [ ]) ++ [ pkgs.cmake self'.packages.metal-toolchain ];
-                # TODO: non-sdk_26 support
-                buildInputs = (old.buildInputs or [ ])
-                ++ [ gguf-tools pkgs.fmt pkgs.nlohmann_json pkgs.apple-sdk_26 ];
-                patches = [
-                  (pkgs.replaceVars ../nix/darwin-build-fixes.patch {
-                    sdkVersion = pkgs.apple-sdk_26.version;
-                    inherit (self'.packages.metal-toolchain) metalVersion;
-                  })
-                ];
-                postPatch = ''
-                  substituteInPlace mlx/backend/cpu/jit_compiler.cpp \
-                    --replace-fail "g++" "${lib.getExe' pkgs.stdenv.cc "c++"}"
-                '';
-
-                DEV_RELEASE = 1;
-                CMAKE_ARGS = toString ([
-                  (lib.cmakeBool "USE_SYSTEM_FMT" true)
-                  (lib.cmakeOptionType "filepath" "FETCHCONTENT_SOURCE_DIR_GGUFLIB" "${gguf-tools}")
-                  (lib.cmakeOptionType "filepath" "FETCHCONTENT_SOURCE_DIR_JSON" "${pkgs.nlohmann_json.src}")
-                  (lib.cmakeOptionType "filepath" "FETCHCONTENT_SOURCE_DIR_NANOBIND" "${nanobind}")
-                  (lib.cmakeBool "FETCHCONTENT_FULLY_DISCONNECTED" true)
-                  (lib.cmakeBool "MLX_BUILD_CPU" true)
-                  (lib.cmakeBool "MLX_BUILD_METAL" true)
-                  (lib.cmakeOptionType "string" "CMAKE_INSTALL_LIBDIR" "lib")
-                  (lib.cmakeOptionType "filepath" "FETCHCONTENT_SOURCE_DIR_METAL_CPP" "${metal_cpp}")
-                  # metal-cpp calls Objective-C methods through pointers that may be nil (e.g.
-                  # ~SharedPtr releases a moved-from null), relying on messages to nil being
-                  # no-ops. Clang 21 treats such a call as undefined and turns the path into a
-                  # trap, so MLX built here can crash (SIGTRAP) where Apple's build does not.
-                  (lib.cmakeOptionType "string" "CMAKE_CXX_FLAGS" "-fno-delete-null-pointer-checks")
-                  (lib.cmakeOptionType "string" "CMAKE_OSX_DEPLOYMENT_TARGET" "${pkgs.apple-sdk_26.version}")
-                  (lib.cmakeOptionType "filepath" "CMAKE_OSX_SYSROOT" "${pkgs.apple-sdk_26.passthru.sdkroot}")
-                ] ++ lib.optionals (isDarwin && isx86_64) [
-                  (lib.cmakeBool "MLX_ENABLE_X64_MAC" true)
-                ]);
-                SDKROOT = pkgs.apple-sdk_26.passthru.sdkroot;
-                MACOSX_DEPLOYMENT_TARGET = pkgs.apple-sdk_26.version;
-              });
+            mlx = prev.mlx.overrideAttrs (old: {
+              postInstall = (old.postInstall or "") + ''
+                for so in "$out/${final.python.sitePackages}/mlx/"core*.so; do
+                  chmod u+w "$so"
+                  install_name_tool -add_rpath "${final.mlx-metal}/${final.python.sitePackages}/mlx/lib" "$so"
+                done
+              '';
+            });
           } // lib.optionalAttrs isLinux {
           mlx = prev.mlx.overrideAttrs (old: {
             nativeBuildInputs = old.nativeBuildInputs ++ lib.optionals cudaSupport [ pkgs.autoAddDriverRunpath ];

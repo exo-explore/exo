@@ -48,7 +48,7 @@ dev = [
 build = ["nanobind"]
 mlx-none = ["anyio"]
 mlx = [
-  "mlx>=0.32.3",
+  "mlx==0.32.4",
   "mlx-lm",
   "mlx-vlm>=0.3.11",
   "mflux==0.17.5",
@@ -80,9 +80,6 @@ members = ["rust/exo_rs", "bench", "tools"]
 
 [tool.uv.sources]
 exo-rs = { workspace = true }
-mlx = [
-  { git = "https://github.com/ml-explore/mlx.git", rev = "36969c094354086e15d2a327a9c50feb20b9cf11", marker = "sys_platform == 'darwin'" },
-]
 mlx-lm = { git = "https://github.com/ml-explore/mlx-lm", rev = "6b572ab1b531dd8fd2d13f6f36a89c2eccda18ea" }
 mflux = { git = "https://github.com/evanev7/mflux", branch = "exo2" }
 torch = [

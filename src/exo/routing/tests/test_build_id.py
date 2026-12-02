@@ -35,8 +35,46 @@ def test_a_frozen_build_reads_the_runner_versions_from_the_modules() -> None:
         module.__version__ = modules[name]  # pyright: ignore[reportAttributeAccessIssue]
         return module
 
-    assert _installed("mlx", _no_metadata, load) == "0.32.4.dev20261102+36969c09"
+    assert _installed("mlx", _no_metadata, load) == "0.32.4+36969c09"
     assert _installed("mlx-lm", _no_metadata, load) == "0.32.3.dev16+g6b572ab1b"
+
+
+def test_same_git_revision_built_on_different_days_matches() -> None:
+    day_one = _installed("mlx", lambda _: "0.32.4.dev20261030+36969c09")
+    day_two = _installed("mlx", lambda _: "0.32.4.dev20261102+36969c09")
+    assert day_one == day_two == "0.32.4+36969c09"
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        ("0.32.4", "0.32.4"),
+        ("0.32.4.dev20261030+36969c09", "0.32.4+36969c09"),
+        ("0.32.4.dev20261030+deadbeef", "0.32.4+deadbeef"),
+        ("0.32.5.dev20261030+36969c09", "0.32.5+36969c09"),
+        ("0.32.4.dev20261030+36969c09.dirty", "0.32.4+36969c09.dirty"),
+        # Without a local revision suffix, the date is the only commit identifier
+        ("0.32.4.dev20261030", "0.32.4.dev20261030"),
+        ("0.32.4.dev20261030+", "0.32.4.dev20261030+"),
+        # setuptools-scm commit distance (.devN) is deterministic, not a build date
+        ("0.32.3.dev16+g6b572ab1b", "0.32.3.dev16+g6b572ab1b"),
+    ],
+)
+def test_version_normalization_preserves_incompatible_builds(
+    raw: str,
+    expected: str,
+) -> None:
+    assert _installed("mlx", lambda _: raw) == expected
+
+
+def test_git_build_stays_distinct_from_pypi_release_and_other_revisions() -> None:
+    release = _installed("mlx", lambda _: "0.32.4")
+    git_a = _installed("mlx", lambda _: "0.32.4.dev20261030+36969c09")
+    git_b = _installed("mlx", lambda _: "0.32.4.dev20261030+deadbeef")
+    nightly_a = _installed("mlx", lambda _: "0.32.4.dev20261030")
+    nightly_b = _installed("mlx", lambda _: "0.32.4.dev20261102")
+
+    assert len({release, git_a, git_b, nightly_a, nightly_b}) == 5
 
 
 @pytest.mark.parametrize("version_attribute", [None, "", 32])
