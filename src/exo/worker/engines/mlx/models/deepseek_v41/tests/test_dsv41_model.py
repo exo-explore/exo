@@ -5,6 +5,7 @@ mapping. Real-weight comparisons with DeepSeek's reference are in the PR's repor
 
 import json
 import struct
+import tomllib
 from dataclasses import replace
 from pathlib import Path
 from typing import cast
@@ -15,6 +16,7 @@ import numpy.typing as npt
 import pytest
 from mlx.utils import tree_flatten
 
+from exo.shared.constants import RESOURCES_DIR
 from exo.worker.engines.mlx.models.deepseek_v41.model import (
     EngramLayout,
     HostEngramTable,
@@ -22,6 +24,8 @@ from exo.worker.engines.mlx.models.deepseek_v41.model import (
     Model,
     ModelArgs,
     NgramHasher,
+    PipelineStage,
+    _window_indices,  # pyright: ignore[reportPrivateUsage]
     fake_quant_fp4,
     fake_quant_fp8,
 )
@@ -330,3 +334,180 @@ def test_compressed_layers_share_their_source(ratio_layer: int) -> None:
     assert source.is_kv_source and source.is_index_source
     reuse = model.layers[ratio_layer + 1].self_attn
     assert reuse.ratio == source.ratio and not reuse.is_kv_source
+
+
+class _FakeGroup:
+    def __init__(self, rank: int, size: int) -> None:
+        self._rank = rank
+        self._size = size
+
+    def rank(self) -> int:
+        return self._rank
+
+    def size(self) -> int:
+        return self._size
+
+
+def test_tensor_sharding_uses_cpu_stream_and_matches_single_device(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cpu_stream = mx.default_stream(mx.Device(mx.cpu))
+    single = _tiny_model()
+    rank0 = _tiny_model()
+    rank1 = _tiny_model()
+    group0 = cast(mx.distributed.Group, cast(object, _FakeGroup(rank=0, size=2)))
+    group1 = cast(mx.distributed.Group, cast(object, _FakeGroup(rank=1, size=2)))
+    rank0.shard(group0)
+    rank1.shard(group1)
+
+    for layer in rank0.layers:
+        assert layer.self_attn.sharding_group is group0
+        assert layer.mlp.sharding_group is group0
+        assert layer.self_attn.o_b_proj.weight.shape == (
+            rank0.args.hidden_size,
+            (rank0.args.o_groups * rank0.args.o_lora_rank) // 2,
+        )
+
+    all_sum_streams: list[object] = []
+
+    def passthrough_all_sum(
+        x: mx.array, *, group: mx.distributed.Group | None = None, stream: object = None
+    ) -> mx.array:
+        del group
+        all_sum_streams.append(stream)
+        return x
+
+    monkeypatch.setattr(mx.distributed, "all_sum", passthrough_all_sum)
+
+    mx.random.seed(7)
+    hidden = mx.random.normal((1, 4, single.args.hidden_size))
+    raw_window_idx = _window_indices(
+        previous=0, length=4, window=single.args.sliding_window
+    )
+    window_idx = mx.broadcast_to(raw_window_idx, (1, *raw_window_idx.shape))
+
+    single_attn = single.layers[0].self_attn(
+        hidden,
+        start_pos=0,
+        window_idx=window_idx,
+        cache=LayerCache(single.args.sliding_window),
+        shared={},
+    )
+    rank0_attn = rank0.layers[0].self_attn(
+        hidden,
+        start_pos=0,
+        window_idx=window_idx,
+        cache=LayerCache(rank0.args.sliding_window),
+        shared={},
+    )
+    rank1_attn = rank1.layers[0].self_attn(
+        hidden,
+        start_pos=0,
+        window_idx=window_idx,
+        cache=LayerCache(rank1.args.sliding_window),
+        shared={},
+    )
+    np.testing.assert_allclose(
+        np.array(rank0_attn + rank1_attn), np.array(single_attn), rtol=0, atol=2e-3
+    )
+
+    single_mlp = single.layers[0].mlp(hidden)
+    rank0_mlp = rank0.layers[0].mlp(hidden)
+    rank1_mlp = rank1.layers[0].mlp(hidden)
+    np.testing.assert_allclose(
+        np.array(rank0_mlp + rank1_mlp), np.array(single_mlp), rtol=0, atol=2e-3
+    )
+
+    # 2 Attention calls + 2 MoE calls on sharded ranks.
+    assert len(all_sum_streams) == 4
+    assert all(s == cpu_stream for s in all_sum_streams)
+
+    all_sum_streams.clear()
+    _ = rank0(mx.array([[1, 2, 3, 4]]), rank0.make_cache())
+    assert len(all_sum_streams) == 2 * rank0.args.num_hidden_layers
+    assert all(s == cpu_stream for s in all_sum_streams)
+
+
+def test_pipeline_collectives_use_cpu_stream_and_slice_last_rank(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cpu_stream = mx.default_stream(mx.Device(mx.cpu))
+    model = _tiny_model()
+    group = cast(mx.distributed.Group, cast(object, _FakeGroup(rank=1, size=3)))
+    model.model.set_pipeline_stage(
+        PipelineStage(
+            group=group,
+            start=2,
+            end=4,
+            previous_rank=0,
+            next_rank=2,
+            last_rank=2,
+        )
+    )
+
+    calls: list[tuple[str, object]] = []
+
+    def fake_recv(
+        shape: tuple[int, ...],
+        dtype: mx.Dtype,
+        src: int,
+        *,
+        group: mx.distributed.Group | None = None,
+        stream: object = None,
+    ) -> mx.array:
+        del src, group
+        calls.append(("recv", stream))
+        return mx.zeros(shape, dtype=dtype)
+
+    def fake_send(
+        x: mx.array,
+        dst: int,
+        *,
+        group: mx.distributed.Group | None = None,
+        stream: object = None,
+    ) -> mx.array:
+        del dst, group
+        calls.append(("send", stream))
+        return x
+
+    def fake_all_gather(
+        x: mx.array,
+        *,
+        group: mx.distributed.Group | None = None,
+        stream: object = None,
+    ) -> mx.array:
+        del group
+        calls.append(("all_gather", stream))
+        return mx.concatenate(
+            [mx.full(x.shape, float(r), dtype=x.dtype) for r in range(3)], axis=0
+        )
+
+    monkeypatch.setattr(mx.distributed, "recv", fake_recv)
+    monkeypatch.setattr(mx.distributed, "send", fake_send)
+    monkeypatch.setattr(mx.distributed, "all_gather", fake_all_gather)
+
+    cache = model.make_cache()
+    logits = model(mx.array([[1, 2, 3]]), cache)
+    assert calls == [
+        ("recv", cpu_stream),
+        ("send", cpu_stream),
+        ("all_gather", cpu_stream),
+    ]
+    expected = model.lm_head(
+        model.model.norm(
+            mx.full((1, 3, model.args.hidden_size), 2.0, dtype=logits.dtype)
+        )
+    )
+    np.testing.assert_allclose(np.array(logits), np.array(expected), rtol=0, atol=1e-5)
+
+
+def test_model_card_enables_mlx_cuda() -> None:
+    card = (
+        Path(RESOURCES_DIR)
+        / "inference_model_cards"
+        / "deepseek_v41"
+        / "deepseek-ai--DeepSeek-V4.1-Flash-1017.toml"
+    )
+    data = tomllib.loads(card.read_text())
+    backends = cast(list[str], data["backends"])
+    assert {"MlxMetal", "MlxCuda"} <= set(backends)

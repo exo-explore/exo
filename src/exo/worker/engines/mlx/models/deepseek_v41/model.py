@@ -990,6 +990,7 @@ class Attention(nn.Module):
         )
         self.sinks = mx.zeros((args.num_attention_heads,), dtype=mx.float32)
         self._group_ids = mx.arange(args.o_groups)[None]
+        self.sharding_group: mx.distributed.Group | None = None
         if self.is_kv_source:
             self.compressor = Compressor(args, layer_id)
         if self.is_index_source:
@@ -1057,7 +1058,16 @@ class Attention(nn.Module):
         )
         output = output.reshape(batch * length, self.o_groups, 1, -1)
         output = cast(mx.array, self.o_a_proj(output, self._group_ids))
-        return self.o_b_proj(output.reshape(batch, length, -1))
+        out = self.o_b_proj(output.reshape(batch, length, -1))
+        if self.sharding_group is not None:
+            # Run ring collectives on CPU so macOS Metal GPU command buffers do not wait
+            # past Apple's watchdog on slower CUDA/Metal peers.
+            out = mx.distributed.all_sum(
+                out,
+                group=self.sharding_group,
+                stream=mx.default_stream(mx.Device(mx.cpu)),
+            )
+        return out
 
     def _compress(
         self, x: mx.array, *, start_pos: int, cache: LayerCache, shared: SharedState
@@ -1194,7 +1204,11 @@ class MoE(nn.Module):
         routed = self.experts(flat, indices, weights)
         out = routed + self.shared_experts(flat).astype(mx.float32)
         if self.sharding_group is not None:
-            out = mx.distributed.all_sum(out, group=self.sharding_group)
+            out = mx.distributed.all_sum(
+                out,
+                group=self.sharding_group,
+                stream=mx.default_stream(mx.Device(mx.cpu)),
+            )
         return mx.reshape(out, shape).astype(x.dtype)
 
 
@@ -1415,7 +1429,11 @@ class TextModel(nn.Module):
         )
         size = sum(_nbytes(shape, dtype) for _, shape, dtype in layout)
         packed = mx.distributed.recv(
-            (size,), mx.uint8, stage.previous_rank, group=stage.group
+            (size,),
+            mx.uint8,
+            stage.previous_rank,
+            group=stage.group,
+            stream=mx.default_stream(mx.Device(mx.cpu)),
         )
         # Evaluate the receive on its own: a rank waiting for the previous stage must not
         # wait inside a GPU command buffer.
@@ -1473,7 +1491,12 @@ class TextModel(nn.Module):
             parts.append(part)
         packed = _pack(parts)
         mx.eval(packed)
-        sent = mx.distributed.send(packed, stage.next_rank, group=stage.group)
+        sent = mx.distributed.send(
+            packed,
+            stage.next_rank,
+            group=stage.group,
+            stream=mx.default_stream(mx.Device(mx.cpu)),
+        )
         mx.eval(sent)
         return sent
 
@@ -1536,8 +1559,16 @@ class TextModel(nn.Module):
                 caches[-1].window = mx.depends(last_window, sent)
         out = _collapse(streams, pre_mix)
         if stage is not None and stage.group.size() > 1:
-            # Every rank needs the last stage's output.
-            gathered = mx.distributed.all_gather(out, group=stage.group)
+            # Every rank needs the last stage's output. Evaluate the gather on the CPU
+            # stream so a faster rank does not sit inside a Metal GPU command buffer
+            # waiting on a slower stage (e.g. heterogeneous Metal + CUDA rings).
+            mx.eval(out)
+            gathered = mx.distributed.all_gather(
+                out,
+                group=stage.group,
+                stream=mx.default_stream(mx.Device(mx.cpu)),
+            )
+            mx.eval(gathered)
             out = gathered[stage.last_rank * batch : (stage.last_rank + 1) * batch]
         return self.norm(out)
 
@@ -1673,7 +1704,8 @@ class Model(nn.Module):
             attn.q_b_proj = shard_linear(attn.q_b_proj, "all-to-sharded", group=group)
             # An output group reads only its own heads, so a rank keeps whole groups.
             shard_inplace(attn.o_a_proj, _shard_groups, group=group)
-            attn.o_b_proj = shard_linear(attn.o_b_proj, "sharded-to-all", group=group)
+            shard_inplace(attn.o_b_proj, "sharded-to-all", group=group)
+            attn.sharding_group = group
             attn.num_heads //= size
             attn.o_groups //= size
             attn._group_ids = mx.arange(attn.o_groups)[None]  # pyright: ignore[reportPrivateUsage]

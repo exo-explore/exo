@@ -12,7 +12,7 @@ capabilities = ["text", "thinking", "thinking_toggle"]
 reasoning_dialect = "tool_conditional"
 
 context_length = 1048576
-backends = ["MlxMetal"]
+backends = ["MlxMetal", "MlxCuda"]
 # The checkpoint as published: FP4 experts and FP8 (32x32 blocks) dense weights load as MLX
 # mxfp4 / mxfp8 unchanged. Vision and the multi-token prediction layers are not loaded, and
 # the two engram tables (203 GB) stay in the downloaded files, read while running.
