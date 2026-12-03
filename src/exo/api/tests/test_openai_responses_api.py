@@ -14,6 +14,7 @@ import pytest
 from exo.api.adapters.responses import (
     collect_responses_response,
     generate_responses_stream,
+    responses_request_to_text_generation,
 )
 from exo.api.types import CompletionTokensDetails, PromptTokensDetails, Usage
 from exo.api.types.openai_responses import (
@@ -269,3 +270,89 @@ class TestGenerateResponsesStreamReasoningTokens:
         response_usage = cast(dict[str, Any], data["response"]["usage"])
         assert response_usage["input_tokens_details"] == {"cached_tokens": 0}
         assert response_usage["output_tokens_details"] == {"reasoning_tokens": 0}
+
+
+class TestReasoningInputItems:
+    """Reasoning items a client sends back (as Codex does) are the reasoning of the
+    assistant turn that follows them, not text the assistant said."""
+
+    async def test_reasoning_joins_the_following_tool_call(self):
+        request = ResponsesRequest.model_validate(
+            {
+                "model": "test-model",
+                "input": [
+                    {"type": "message", "role": "user", "content": "List the files."},
+                    {
+                        "type": "reasoning",
+                        "summary": [
+                            {"type": "summary_text", "text": "I should call ls."}
+                        ],
+                    },
+                    {
+                        "type": "function_call",
+                        "call_id": "call_1",
+                        "name": "shell",
+                        "arguments": '{"cmd": "ls"}',
+                    },
+                    {
+                        "type": "function_call_output",
+                        "call_id": "call_1",
+                        "output": "a.py b.py",
+                    },
+                ],
+            }
+        )
+
+        params = await responses_request_to_text_generation(request)
+
+        assert params.chat_template_messages == [
+            {"role": "user", "content": "List the files."},
+            {
+                "role": "assistant",
+                "content": "",
+                "reasoning_content": "I should call ls.",
+                "tool_calls": [
+                    {
+                        "id": "call_1",
+                        "type": "function",
+                        "function": {"name": "shell", "arguments": '{"cmd": "ls"}'},
+                    }
+                ],
+            },
+            {"role": "tool", "tool_call_id": "call_1", "content": "a.py b.py"},
+        ]
+
+    async def test_reasoning_joins_the_following_assistant_message(self):
+        request = ResponsesRequest.model_validate(
+            {
+                "model": "test-model",
+                "input": [
+                    {"type": "message", "role": "user", "content": "Hi"},
+                    {
+                        "type": "reasoning",
+                        "summary": [
+                            {"type": "summary_text", "text": "Greet "},
+                            {"type": "summary_text", "text": "back."},
+                        ],
+                    },
+                    {
+                        "type": "message",
+                        "role": "assistant",
+                        "content": [{"type": "output_text", "text": "Hello!"}],
+                    },
+                    {"type": "message", "role": "user", "content": "Bye"},
+                ],
+            }
+        )
+
+        params = await responses_request_to_text_generation(request)
+
+        assert params.chat_template_messages == [
+            {"role": "user", "content": "Hi"},
+            {
+                "role": "assistant",
+                "content": "Hello!",
+                "reasoning_content": "Greet back.",
+            },
+            {"role": "user", "content": "Bye"},
+        ]

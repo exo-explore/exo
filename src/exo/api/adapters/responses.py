@@ -134,6 +134,36 @@ def _append_tool_call(
     )
 
 
+def _reasoning_only_turn(
+    chat_template_messages: list[dict[str, Any]],
+) -> dict[str, Any] | None:
+    """The last message, if it is an assistant turn holding nothing but reasoning so far."""
+    if not chat_template_messages:
+        return None
+    prev = chat_template_messages[-1]
+    if (
+        prev.get("role") == "assistant"
+        and "reasoning_content" in prev
+        and prev.get("content") == ""
+        and "tool_calls" not in prev
+    ):
+        return prev
+    return None
+
+
+def _append_reasoning(
+    chat_template_messages: list[dict[str, Any]], reasoning_text: str
+) -> None:
+    # Reasoning is the start of the assistant turn that follows it, not a turn of its own:
+    # the next message or tool call joins it, so the chat template renders it as reasoning
+    if (prev := _reasoning_only_turn(chat_template_messages)) is not None:
+        prev["reasoning_content"] = f"{prev['reasoning_content']}{reasoning_text}"
+        return
+    chat_template_messages.append(
+        {"role": "assistant", "content": "", "reasoning_content": reasoning_text}
+    )
+
+
 async def responses_request_to_text_generation(
     request: ResponsesRequest,
 ) -> TextGenerationTaskParams:
@@ -194,6 +224,10 @@ async def responses_request_to_text_generation(
                             {"role": item.role, "content": multimodal}
                         )
                         has_images = False
+                    elif item.role == "assistant" and (
+                        reasoning_turn := _reasoning_only_turn(chat_template_messages)
+                    ):
+                        reasoning_turn["content"] = content
                     else:
                         chat_template_messages.append(
                             {"role": item.role, "content": content}
@@ -303,9 +337,7 @@ async def responses_request_to_text_generation(
                             entry.get("text", "") for entry in item.summary
                         )
                     if reasoning_text:
-                        chat_template_messages.append(
-                            {"role": "assistant", "content": reasoning_text}
-                        )
+                        _append_reasoning(chat_template_messages, reasoning_text)
                 case CompactionInputItem():
                     if item.summary:
                         chat_template_messages.append(
