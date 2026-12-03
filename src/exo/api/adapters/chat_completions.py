@@ -156,7 +156,9 @@ async def chat_request_to_text_generation(
         if input_messages
         else [InputMessage(role="user", content=InputMessageContent(""))],
         instructions=InputMessageContent(instructions) if instructions else None,
-        max_output_tokens=request.max_tokens,
+        max_output_tokens=request.max_completion_tokens
+        if request.max_completion_tokens is not None
+        else request.max_tokens,
         temperature=request.temperature,
         top_p=request.top_p,
         top_k=request.top_k,

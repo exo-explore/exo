@@ -270,6 +270,7 @@ Executes a chat completion request using an OpenAI-compatible schema. Supports s
 * `messages`: array, required - Conversation messages
 * `stream`: boolean (default: false) - Enable streaming responses
 * `max_tokens`: integer (optional) - Maximum tokens to generate
+* `max_completion_tokens`: integer (optional) - The same, under OpenAI's current name; takes precedence over `max_tokens`
 * `temperature`: float (optional) - Sampling temperature
 * `top_p`: float (optional) - Nucleus sampling parameter
 * `top_k`: integer (optional) - Top-k sampling parameter
