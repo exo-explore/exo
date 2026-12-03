@@ -231,6 +231,9 @@ class ChatCompletionRequest(BaseModel):
     logprobs: bool | None = None
     top_logprobs: int | None = None
     max_tokens: int | None = None
+    # OpenAI's replacement for max_tokens, which it has deprecated: what its SDKs and
+    # most clients now send
+    max_completion_tokens: int | None = None
     n: int | None = None
     presence_penalty: float | None = None
     response_format: dict[str, Any] | None = None
