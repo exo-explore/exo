@@ -65,6 +65,7 @@ from exo.api.command_acceptance import (
 )
 from exo.api.keepalive import with_sse_keepalive
 from exo.api.listening_socket import serve_on_socket
+from exo.api.deprecation import DeprecatedAliasMiddleware
 from exo.api.recent_events import RecentEvents
 from exo.api.request_logger import RequestLogger
 from exo.api.serving_client import (
@@ -472,6 +473,7 @@ class API:
 
         self.app.add_middleware(RequestLogger)
         self.app.add_middleware(ClosesStreams)
+        self.app.add_middleware(DeprecatedAliasMiddleware)
 
         self._setup_exception_handlers()
         self._setup_cors()
@@ -596,10 +598,12 @@ class API:
             self.chat_completions
         )
         self.app.post("/ollama/api/chat", response_model=None)(self.ollama_chat)
+        # Deprecated compatibility alias; see #2314 for the removal window.
         self.app.post("/ollama/api/api/chat", response_model=None)(self.ollama_chat)
         self.app.post("/ollama/api/v1/chat", response_model=None)(self.ollama_chat)
         self.app.post("/ollama/api/generate", response_model=None)(self.ollama_generate)
         self.app.get("/ollama/api/tags")(self.ollama_tags)
+        # Deprecated compatibility alias; see #2314 for the removal window.
         self.app.get("/ollama/api/api/tags")(self.ollama_tags)
         self.app.get("/ollama/api/v1/tags")(self.ollama_tags)
         self.app.post("/ollama/api/show")(self.ollama_show)
