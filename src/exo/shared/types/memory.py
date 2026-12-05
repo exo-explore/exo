@@ -19,7 +19,7 @@ class Memory(FrozenModel):
 
     @in_kb.setter
     def in_kb(self, val: int):
-        """Set this memorys value in kilobytes."""
+        """Set this memories value in kilobytes."""
         self.in_bytes = val * 1024
 
     @classmethod
