@@ -4,6 +4,7 @@ import psutil
 import pytest
 
 from exo.shared.types.memory import Memory
+from exo.utils.info_gatherer.info_gatherer import read_override_memory
 from exo.utils.info_gatherer.macmon import MacmonMetrics
 from exo.utils.info_gatherer.system_info import get_gpu_working_set
 
@@ -42,6 +43,31 @@ def test_memory_reports_carry_the_gpus_working_set() -> None:
 
     assert metrics.memory.ram_available == Memory.from_bytes(12 * GB)
     assert metrics.memory.gpu_working_set == working_set
+
+
+def test_macmon_reports_the_override_as_available_ram() -> None:
+    metrics = MacmonMetrics.from_raw_json(
+        _macmon_line(24 * GB, 10 * GB), override_memory=20 * GB
+    )
+
+    assert metrics.memory.ram_available == Memory.from_bytes(20 * GB)
+    assert metrics.memory.ram_total == Memory.from_bytes(24 * GB)
+
+
+def test_macmon_reports_its_own_reading_without_an_override() -> None:
+    metrics = MacmonMetrics.from_raw_json(_macmon_line(24 * GB, 10 * GB))
+
+    assert metrics.memory.ram_available == Memory.from_bytes(14 * GB)
+
+
+def test_the_override_is_read_from_the_environment(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("OVERRIDE_MEMORY_MB", "20480")
+    assert read_override_memory() == 20 * GB
+
+    monkeypatch.delenv("OVERRIDE_MEMORY_MB")
+    assert read_override_memory() is None
 
 
 def test_the_gpus_working_set_is_most_of_the_ram() -> None:
