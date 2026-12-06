@@ -400,12 +400,24 @@ GatheredInfo = (
 )
 
 
+def read_override_memory() -> int | None:
+    override_memory_env = os.getenv("OVERRIDE_MEMORY_MB")
+    if not override_memory_env:
+        return None
+    return Memory.from_mb(int(override_memory_env)).in_bytes
+
+
 @dataclass
 class InfoGatherer:
     info_sender: Sender[GatheredInfo]
     _tg: TaskGroup = field(init=False, default_factory=TaskGroup)
     _psutil_enabled: bool = field(init=False, default=False)
     _gpu_working_set: Memory | None = field(init=False, default=None)
+    # OVERRIDE_MEMORY_MB, in bytes: the RAM to report as available in place of the
+    # reading, whether that comes from macmon or psutil
+    _override_memory: int | None = field(
+        init=False, default_factory=read_override_memory
+    )
 
     async def _can_read_macmon_metrics(self, macmon_path: str) -> bool:
         try:
@@ -518,17 +530,11 @@ class InfoGatherer:
         if self._psutil_enabled:
             return
         self._psutil_enabled = True
-        override_memory_env = os.getenv("OVERRIDE_MEMORY_MB")
-        override_memory: int | None = (
-            Memory.from_mb(int(override_memory_env)).in_bytes
-            if override_memory_env
-            else None
-        )
         while True:
             try:
                 await self.info_sender.send(
                     MemoryUsage.from_psutil(
-                        override_memory=override_memory,
+                        override_memory=self._override_memory,
                         gpu_working_set=self._gpu_working_set,
                     )
                 )
@@ -620,7 +626,7 @@ class InfoGatherer:
                             )
                             text = data.decode("utf-8", errors="replace").strip()
                             metrics = MacmonMetrics.from_raw_json(
-                                text, self._gpu_working_set
+                                text, self._gpu_working_set, self._override_memory
                             )
                         await self.info_sender.send(metrics)
             except TimeoutError:
