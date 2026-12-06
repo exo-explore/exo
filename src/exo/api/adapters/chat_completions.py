@@ -9,6 +9,7 @@ from typing import Any
 from exo.api.collected_response import GenerationFailedError, request_error
 from exo.api.types import (
     ChatCompletionChoice,
+    ChatCompletionContentPart,
     ChatCompletionMessage,
     ChatCompletionMessageImageUrl,
     ChatCompletionMessageText,
@@ -70,6 +71,9 @@ async def chat_request_to_text_generation(
     for msg in request.messages:
         # Normalize content to string
         content: str
+        # Kept so the chat template sees the same parts, whether the client sent
+        # one part or a list of them
+        content_parts: list[ChatCompletionContentPart] = []
         has_images = False
         if msg.content is None:
             content = ""
@@ -78,6 +82,7 @@ async def chat_request_to_text_generation(
         elif isinstance(msg.content, ChatCompletionMessageText):
             content = msg.content.text
         elif isinstance(msg.content, ChatCompletionMessageImageUrl):
+            content_parts = [msg.content]
             url = msg.content.image_url.get("url", "")
             if url:
                 if url.startswith(("http://", "https://")):
@@ -87,6 +92,7 @@ async def chat_request_to_text_generation(
                 has_images = True
             content = ""
         else:
+            content_parts = msg.content
             text_parts: list[str] = []
             for part in msg.content:
                 if isinstance(part, ChatCompletionMessageText):
@@ -127,8 +133,7 @@ async def chat_request_to_text_generation(
             # Normalize content for model_dump
             if has_images:
                 multimodal_content: list[dict[str, Any]] = []
-                assert isinstance(msg.content, list)
-                for part in msg.content:
+                for part in content_parts:
                     if isinstance(part, ChatCompletionMessageText):
                         multimodal_content.append({"type": "text", "text": part.text})
                     else:
