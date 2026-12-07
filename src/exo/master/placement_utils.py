@@ -106,11 +106,9 @@ def _allocate_and_validate_layers(
         ],
     )
 
-    total_storage = model_card.resident_size
-    total_layers = model_card.n_layers
     for i, node_id in enumerate(node_ids):
         node_layers = layer_allocations[i]
-        required_memory = (total_storage * node_layers) // total_layers
+        required_memory = _layers_memory(model_card, node_layers)
         available_memory = node_memory[node_id].ram_available
         if required_memory > available_memory:
             raise ValueError(
@@ -122,6 +120,49 @@ def _allocate_and_validate_layers(
     return layer_allocations
 
 
+def _layers_memory(model_card: ModelCard, layers: int) -> Memory:
+    return (model_card.resident_size * layers) // model_card.n_layers
+
+
+def _cfg_stage_nodes(cycle: Cycle) -> list[tuple[NodeId, NodeId]]:
+    """The two nodes that run each pipeline stage under CFG parallel: the stage's node in
+    group 0 (the first half of the cycle, ascending) and in group 1 (the second half,
+    descending), so that a stage's two nodes hold the same layers."""
+    node_ids = cycle.node_ids
+    return [
+        (node_ids[stage], node_ids[len(node_ids) - 1 - stage])
+        for stage in range(len(node_ids) // 2)
+    ]
+
+
+def _cfg_layer_allocations(
+    model_card: ModelCard,
+    cycle: Cycle,
+    node_memory: Mapping[NodeId, MemoryUsage],
+) -> list[int] | None:
+    """Layers per pipeline stage under CFG parallel, or None if a group can't hold them.
+
+    Each CFG group runs the whole model, and both nodes of a stage hold its layers, so a
+    stage gets layers by the memory of the smaller of its two nodes."""
+    stage_memory = [
+        min(node_memory[first].ram_available, node_memory[second].ram_available)
+        for first, second in _cfg_stage_nodes(cycle)
+    ]
+    total_memory = sum(stage_memory, start=Memory())
+    if total_memory.in_bytes == 0 or model_card.n_layers < len(stage_memory):
+        return None
+    layer_allocations = allocate_layers_proportionally(
+        total_layers=model_card.n_layers,
+        memory_fractions=[memory / total_memory for memory in stage_memory],
+    )
+    if any(
+        _layers_memory(model_card, layers) > memory
+        for layers, memory in zip(layer_allocations, stage_memory, strict=True)
+    ):
+        return None
+    return layer_allocations
+
+
 def get_shard_assignments_for_pipeline_parallel(
     model_card: ModelCard,
     cycle: Cycle,
@@ -129,18 +170,23 @@ def get_shard_assignments_for_pipeline_parallel(
 ) -> ShardAssignments:
     """Create shard assignments for pipeline parallel execution."""
     world_size = len(cycle)
-    use_cfg_parallel = model_card.uses_cfg and world_size >= 2 and world_size % 2 == 0
-
-    if use_cfg_parallel:
-        return _get_shard_assignments_for_cfg_parallel(model_card, cycle, node_memory)
-    else:
-        return _get_shard_assignments_for_pure_pipeline(model_card, cycle, node_memory)
+    if model_card.uses_cfg and world_size >= 2 and world_size % 2 == 0:
+        _validate_cycle(cycle)
+        # CFG parallel needs each half of the cycle to hold the whole model. When they
+        # can't, one pipeline over all the nodes runs both CFG branches in turn, as on an
+        # odd number of nodes
+        layer_allocations = _cfg_layer_allocations(model_card, cycle, node_memory)
+        if layer_allocations is not None:
+            return _get_shard_assignments_for_cfg_parallel(
+                model_card, cycle, layer_allocations
+            )
+    return _get_shard_assignments_for_pure_pipeline(model_card, cycle, node_memory)
 
 
 def _get_shard_assignments_for_cfg_parallel(
     model_card: ModelCard,
     cycle: Cycle,
-    node_memory: Mapping[NodeId, MemoryUsage],
+    layer_allocations: list[int],
 ) -> ShardAssignments:
     """Create shard assignments for CFG parallel execution.
 
@@ -149,18 +195,9 @@ def _get_shard_assignments_for_cfg_parallel(
     group 1's ranks in reverse order so both "last stages" are neighbors for
     efficient CFG exchange.
     """
-    _validate_cycle(cycle)
-
     world_size = len(cycle)
     cfg_world_size = 2
     pipeline_world_size = world_size // cfg_world_size
-
-    # Allocate layers for one pipeline group (both groups run the same layers)
-    pipeline_node_ids = cycle.node_ids[:pipeline_world_size]
-    pipeline_memory = _compute_total_memory(pipeline_node_ids, node_memory)
-    layer_allocations = _allocate_and_validate_layers(
-        pipeline_node_ids, node_memory, pipeline_memory, model_card
-    )
 
     # Ring topology: group 0 ascending [0,1,2,...], group 1 descending [...,2,1,0]
     # This places both last stages as neighbors for CFG exchange.
