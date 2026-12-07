@@ -478,6 +478,11 @@ class ExoBatchGenerator:
 
             if is_done:
                 del self._active_tasks[response.uid]
+                if response.finish_reason is None:
+                    # A stop sequence ended it, not mlx_lm: the sequence is still in the
+                    # batch, and would otherwise go on generating (unseen) up to its token
+                    # limit, taking a slot and a share of every step from the others
+                    self._finish_in_batch([response.uid])
             elif (
                 max_stop_len > 0
                 and len(state.potential_stop_sequence_text) > max_stop_len
@@ -501,6 +506,11 @@ class ExoBatchGenerator:
         # reached its token limit, instead of being removed from the batch here. Removing it
         # between steps deadlocked pipeline-parallel instances; finishing is the path every
         # completed request takes. Its last token is discarded.
+        self._finish_in_batch(uids)
+        for uid in uids:
+            self._active_tasks.pop(uid, None)
+
+    def _finish_in_batch(self, uids: list[int]) -> None:
         generation_batch = self._mlx_gen._generation_batch
         generating = {uid: i for i, uid in enumerate(generation_batch.uids)}
         for uid in uids:
@@ -510,8 +520,6 @@ class ExoBatchGenerator:
         waiting = [uid for uid in uids if uid not in generating]
         if waiting:
             self._mlx_gen.remove(waiting)
-        for uid in uids:
-            self._active_tasks.pop(uid, None)
 
     def close(self) -> None:
         self._mlx_gen.close()
