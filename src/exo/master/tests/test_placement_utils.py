@@ -21,7 +21,7 @@ from exo.shared.types.profiling import (
     NetworkInterfaceInfo,
     NodeNetworkInfo,
 )
-from exo.shared.types.topology import Connection, SocketConnection
+from exo.shared.types.topology import Connection, Cycle, SocketConnection
 from exo.shared.types.worker.shards import (
     CfgShardMetadata,
     PipelineShardMetadata,
@@ -643,6 +643,74 @@ class TestCfgParallelPlacement:
         # Odd node count with CFG model falls back to PipelineShardMetadata (sequential CFG)
         for shard in shards:
             assert isinstance(shard, PipelineShardMetadata)
+
+    def _cfg_model_card(self) -> ModelCard:
+        return ModelCard(
+            model_id=ModelId("qwen-image-test"),
+            n_layers=60,
+            storage_size=Memory.from_kb(1000),
+            hidden_size=1,
+            supports_tensor=False,
+            uses_cfg=True,
+            tasks=[ModelTask.TextToImage],
+            backends=[Backend.MlxMetal],
+        )
+
+    def test_two_nodes_that_only_hold_the_model_together_use_one_pipeline(self):
+        """CFG parallel puts the whole model on each of two nodes. When neither holds it,
+        the two nodes run it as one pipeline, which fits."""
+        node_a, node_b = NodeId(), NodeId()
+        node_memory = {
+            node_a: create_node_memory(600 * 1024),
+            node_b: create_node_memory(600 * 1024),
+        }
+
+        assignments = get_shard_assignments_for_pipeline_parallel(
+            self._cfg_model_card(), Cycle(node_ids=[node_a, node_b]), node_memory
+        )
+
+        shards = list(assignments.runner_to_shard.values())
+        assert all(isinstance(shard, PipelineShardMetadata) for shard in shards)
+        assert sorted((s.start_layer, s.end_layer) for s in shards) == [
+            (0, 30),
+            (30, 60),
+        ]
+
+    def test_cfg_parallel_fits_each_stage_on_both_of_its_nodes(self):
+        """Group 1 holds the same layers as group 0: its nodes' memory counts too."""
+        nodes = [NodeId() for _ in range(4)]
+        # group 0 is nodes[0], nodes[1]; group 1 runs nodes[3] as stage 0, nodes[2] as 1
+        free_kb = [700, 700, 700, 400]
+        node_memory = {
+            node: create_node_memory(kb * 1024)
+            for node, kb in zip(nodes, free_kb, strict=True)
+        }
+
+        assignments = get_shard_assignments_for_pipeline_parallel(
+            self._cfg_model_card(), Cycle(node_ids=nodes), node_memory
+        )
+
+        for node, kb in zip(nodes, free_kb, strict=True):
+            shard = assignments.runner_to_shard[assignments.node_to_runner[node]]
+            assert isinstance(shard, CfgShardMetadata)
+            assert 1000 * (shard.end_layer - shard.start_layer) // 60 <= kb
+
+    def test_cfg_groups_that_cannot_hold_the_model_use_one_pipeline(self):
+        nodes = [NodeId() for _ in range(4)]
+        free_kb = [2000, 2000, 300, 300]
+        node_memory = {
+            node: create_node_memory(kb * 1024)
+            for node, kb in zip(nodes, free_kb, strict=True)
+        }
+
+        assignments = get_shard_assignments_for_pipeline_parallel(
+            self._cfg_model_card(), Cycle(node_ids=nodes), node_memory
+        )
+
+        for node, kb in zip(nodes, free_kb, strict=True):
+            shard = assignments.runner_to_shard[assignments.node_to_runner[node]]
+            assert isinstance(shard, PipelineShardMetadata)
+            assert 1000 * (shard.end_layer - shard.start_layer) // 60 <= kb
 
     def test_two_nodes_non_cfg_model_uses_pipeline(self):
         """Two nodes with non-CFG model should use pure pipeline (PipelineShardMetadata)."""
