@@ -221,6 +221,27 @@ def parse_tool_calls(
     tool_call_text_parts: list[str] = []
     accumulated_tool_calls: list[ToolCallItem] = []
 
+    def ending_with_text(
+        response: GenerationResponse,
+    ) -> Generator[GenerationResponse | ToolCallResponse]:
+        """Give back text that isn't a tool call. When generation ends with it, the tool
+        calls the model completed before it still go out, after the text."""
+        if not accumulated_tool_calls or (
+            response.finish_reason is None and response.stats is None
+        ):
+            yield response
+            return
+        if response.text:
+            yield response.model_copy(
+                update={"finish_reason": None, "usage": None, "stats": None}
+            )
+        yield ToolCallResponse(
+            tool_calls=list(accumulated_tool_calls),
+            usage=response.usage,
+            stats=response.stats,
+        )
+        accumulated_tool_calls.clear()
+
     for response in responses:
         if response is None:
             yield None
@@ -259,7 +280,9 @@ def parse_tool_calls(
                 # What the model wrote isn't a tool call we can read: give it back as text, as
                 # other OpenAI-compatible servers do, rather than failing the request
                 logger.warning(f"tool call parsing failed for text {combined}")
-                yield response.model_copy(update={"text": combined, "token": 0})
+                yield from ending_with_text(
+                    response.model_copy(update={"text": combined, "token": 0})
+                )
                 continue
 
             accumulated_tool_calls.extend(parsed)
@@ -278,10 +301,11 @@ def parse_tool_calls(
             logger.info(
                 "tool call parsing interrupted, yield partial tool call as text"
             )
-            response = response.model_copy(
-                update={"text": "".join(tool_call_text_parts), "token": 0}
+            yield from ending_with_text(
+                response.model_copy(
+                    update={"text": "".join(tool_call_text_parts), "token": 0}
+                )
             )
-            yield response
 
     if not accumulated_tool_calls:
         logger.warning("Tool calls should have all been emitted but were not")
