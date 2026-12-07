@@ -188,6 +188,67 @@ class TestParseToolCalls:
         assert results[0].text == "<tool_call>test_fn unfinished"
         assert results[0].finish_reason == "stop"
 
+    def test_calls_made_before_one_cut_off_at_the_end_are_kept(self):
+        """Out of tokens in the middle of a second tool call: the first, complete call
+        still goes out, after the unfinished one as text."""
+        texts = [
+            "<tool_call>",
+            "first",
+            "</tool_call>",
+            "\n",
+            "<tool_call>",
+            "seco",
+        ]
+        results = list(
+            parse_tool_calls(_make_responses(texts), _dummy_parser, tools=None)
+        )
+
+        assert [type(r) for r in results] == [
+            GenerationResponse,
+            GenerationResponse,
+            ToolCallResponse,
+        ]
+        unfinished, calls = results[1], results[2]
+        assert isinstance(unfinished, GenerationResponse)
+        assert unfinished.text == "<tool_call>seco"
+        assert unfinished.finish_reason is None
+        assert isinstance(calls, ToolCallResponse)
+        assert [json.loads(call.arguments) for call in calls.tool_calls] == [
+            {"arg": "first"}
+        ]
+
+    def test_calls_made_before_an_unreadable_last_one_are_kept(self):
+        def _parse_only_good(text: str, _tools: object = None) -> dict[str, Any]:
+            if "good" not in text:
+                raise ValueError("parse failed")
+            return {"name": "test_fn", "arguments": {"arg": text}}
+
+        texts = [
+            "<tool_call>",
+            "good",
+            "</tool_call>",
+            "<tool_call>",
+            "bad",
+            "</tool_call>",
+        ]
+        results = list(
+            parse_tool_calls(
+                _make_responses(texts),
+                make_mlx_parser("<tool_call>", "</tool_call>", _parse_only_good),
+                tools=None,
+            )
+        )
+
+        assert [type(r) for r in results] == [GenerationResponse, ToolCallResponse]
+        text, calls = results
+        assert isinstance(text, GenerationResponse)
+        assert text.text == "<tool_call>bad</tool_call>"
+        assert text.finish_reason is None
+        assert isinstance(calls, ToolCallResponse)
+        assert [json.loads(call.arguments) for call in calls.tool_calls] == [
+            {"arg": "good"}
+        ]
+
     def test_tool_schema_coerces_string_arguments_to_expected_types(self):
         """Tool argument values should be coerced using provided JSON schema."""
 
