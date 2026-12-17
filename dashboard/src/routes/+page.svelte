@@ -290,12 +290,23 @@
     const isMacStudio = (node: (typeof data.nodes)[string] | undefined) =>
       node?.system_info?.model_id === "Mac Studio";
 
+    // Nodes that report port state are judged by it: en2 does carry RDMA on some Mac
+    // Studios (e.g. M5 Ultra). Older nodes don't report it, so assume en2 has no RDMA.
+    const en2LacksRdma = (
+      nodeId: string,
+      node: (typeof data.nodes)[string] | undefined,
+    ) => {
+      if (!isMacStudio(node)) return false;
+      const activePorts = rdmaCtl[nodeId]?.activePorts;
+      return activePorts ? !activePorts.includes("rdma_en2") : true;
+    };
+
     for (const edge of edges) {
       if (!edge.sourceRdmaIface && !edge.sinkRdmaIface) continue;
 
       const sourceNode = data?.nodes?.[edge.source];
       if (
-        isMacStudio(sourceNode) &&
+        en2LacksRdma(edge.source, sourceNode) &&
         edge.sourceRdmaIface === "rdma_en2" &&
         rdmaCtl[edge.source]?.enabled
       ) {
@@ -313,7 +324,7 @@
 
       const sinkNode = data?.nodes?.[edge.target];
       if (
-        isMacStudio(sinkNode) &&
+        en2LacksRdma(edge.target, sinkNode) &&
         edge.sinkRdmaIface === "rdma_en2" &&
         rdmaCtl[edge.target]?.enabled
       ) {

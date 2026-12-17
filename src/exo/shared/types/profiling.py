@@ -112,9 +112,11 @@ class NodeThunderboltInfo(FrozenModel):
 
 
 class NodeRdmaCtlStatus(FrozenModel):
-    """Whether RDMA is enabled on this node (via rdma_ctl)."""
+    """Whether RDMA is enabled on this node (via rdma_ctl), and which RDMA ports are up."""
 
     enabled: bool
+    # RDMA devices whose port is PORT_ACTIVE (ibv_devinfo); None when not reported
+    active_ports: Sequence[str] | None = None
 
 
 class ThunderboltBridgeStatus(FrozenModel):

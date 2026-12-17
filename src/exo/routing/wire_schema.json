@@ -3022,6 +3022,19 @@
     "NodeRdmaCtlStatus": {
       "additionalProperties": false,
       "properties": {
+        "active_ports": {
+          "anyOf": [
+            {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "enabled": {
           "type": "boolean"
         }
@@ -3156,6 +3169,19 @@
         "RdmaCtlStatus": {
           "additionalProperties": false,
           "properties": {
+            "active_ports": {
+              "anyOf": [
+                {
+                  "items": {
+                    "type": "string"
+                  },
+                  "type": "array"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
             "enabled": {
               "type": "boolean"
             }

@@ -672,7 +672,9 @@ def apply_node_gathered_info(event: NodeGatheredInfo, state: State) -> State:
         case RdmaCtlStatus():
             update["node_rdma_ctl"] = {
                 **state.node_rdma_ctl,
-                event.node_id: NodeRdmaCtlStatus(enabled=info.enabled),
+                event.node_id: NodeRdmaCtlStatus(
+                    enabled=info.enabled, active_ports=info.active_ports
+                ),
             }
             # If RDMA just got disabled on this node, drop any RDMA edges touching it
             # so placement / topology consumers cannot pick a disabled node for an
