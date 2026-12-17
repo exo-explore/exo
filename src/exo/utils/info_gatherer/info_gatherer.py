@@ -219,9 +219,13 @@ def parse_active_rdma_ports(ibv_devinfo_output: str) -> list[str]:
         line = raw_line.strip()
         if line.startswith("hca_id:"):
             current = line.split(":", 1)[1].strip()
-        elif line.startswith("state:") and current is not None:
-            if "PORT_ACTIVE" in line and current not in active:
-                active.append(current)
+        elif (
+            line.startswith("state:")
+            and current is not None
+            and "PORT_ACTIVE" in line
+            and current not in active
+        ):
+            active.append(current)
     return active
 
 
