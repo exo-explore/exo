@@ -211,8 +211,37 @@ class MacThunderboltConnections(TaggedModel):
     conns: Sequence[ThunderboltConnection]
 
 
+def parse_active_rdma_ports(ibv_devinfo_output: str) -> list[str]:
+    """RDMA devices (e.g. ``rdma_en2``) whose port is PORT_ACTIVE in ``ibv_devinfo`` output."""
+    active: list[str] = []
+    current: str | None = None
+    for raw_line in ibv_devinfo_output.splitlines():
+        line = raw_line.strip()
+        if line.startswith("hca_id:"):
+            current = line.split(":", 1)[1].strip()
+        elif line.startswith("state:") and current is not None:
+            if "PORT_ACTIVE" in line and current not in active:
+                active.append(current)
+    return active
+
+
+async def _gather_active_rdma_ports() -> list[str] | None:
+    if shutil.which("ibv_devinfo") is None:
+        return None
+    try:
+        with anyio.fail_after(5):
+            proc = await anyio.run_process(["ibv_devinfo"], check=False)
+    except (TimeoutError, OSError):
+        return None
+    if proc.returncode != 0:
+        return None
+    return parse_active_rdma_ports(proc.stdout.decode("utf-8"))
+
+
 class RdmaCtlStatus(TaggedModel):
     enabled: bool
+    # None when unknown (ibv_devinfo missing or failed), so consumers can fall back
+    active_ports: Sequence[str] | None = None
 
     @classmethod
     async def gather(cls) -> Self | None:
@@ -227,7 +256,7 @@ class RdmaCtlStatus(TaggedModel):
             return None
         output = proc.stdout.decode("utf-8").lower().strip()
         if "enabled" in output:
-            return cls(enabled=True)
+            return cls(enabled=True, active_ports=await _gather_active_rdma_ports())
         if "disabled" in output:
             return cls(enabled=False)
         return None

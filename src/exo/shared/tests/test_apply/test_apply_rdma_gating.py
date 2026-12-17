@@ -197,6 +197,32 @@ def test_rdma_ctl_status_disabled_purges_existing_rdma_edges():
     assert state.node_rdma_ctl[node_a].enabled is False
 
 
+def test_rdma_ctl_status_keeps_active_ports():
+    node_a = NodeId()
+    state = apply_node_gathered_info(
+        NodeGatheredInfo(
+            node_id=node_a,
+            when=_now(),
+            info=RdmaCtlStatus(enabled=True, active_ports=["rdma_en2", "rdma_en3"]),
+        ),
+        State(),
+    )
+
+    active_ports = state.node_rdma_ctl[node_a].active_ports
+    assert active_ports is not None
+    assert list(active_ports) == ["rdma_en2", "rdma_en3"]
+
+
+def test_rdma_ctl_status_without_active_ports_is_unknown():
+    node_a = NodeId()
+    state = apply_node_gathered_info(
+        NodeGatheredInfo(node_id=node_a, when=_now(), info=RdmaCtlStatus(enabled=True)),
+        State(),
+    )
+
+    assert state.node_rdma_ctl[node_a].active_ports is None
+
+
 def test_topology_remove_all_rdma_connections_touching_keeps_socket_edges():
     """Purging RDMA edges for a disabled node must not affect non-RDMA edges."""
     from exo.shared.types.multiaddr import Multiaddr

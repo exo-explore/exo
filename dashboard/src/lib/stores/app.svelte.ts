@@ -281,8 +281,11 @@ interface RawStateResponse {
       }>;
     }
   >;
-  // RDMA ctl status per node
-  nodeRdmaCtl?: Record<string, { enabled: boolean }>;
+  // RDMA ctl status per node; activePorts are RDMA devices whose port is PORT_ACTIVE
+  nodeRdmaCtl?: Record<
+    string,
+    { enabled: boolean; activePorts?: string[] | null }
+  >;
   // Thunderbolt bridge status per node
   nodeThunderboltBridge?: Record<
     string,
@@ -683,7 +686,9 @@ class AppStore {
       }
     >
   >({});
-  nodeRdmaCtl = $state<Record<string, { enabled: boolean }>>({});
+  nodeRdmaCtl = $state<
+    Record<string, { enabled: boolean; activePorts?: string[] | null }>
+  >({});
   nodeThunderboltBridge = $state<
     Record<
       string,
