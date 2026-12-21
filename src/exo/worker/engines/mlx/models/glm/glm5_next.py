@@ -700,6 +700,9 @@ class Glm5NextAttention(nn.Module):
             scores = mx.where((idx >= 0)[:, None, :], scores, -mx.inf)
             probs = mx.softmax(scores, axis=-1, precise=True)
             outs.append((probs @ gathered).astype(q.dtype))  # [Lb, H, C]
+            if length > _SPARSE_PREFILL_QUERY_BLOCK:
+                # Free this block's gathered latents before the next block, as Indexer does for its chunks.
+                mx.eval(outs[-1])
         out = outs[0] if len(outs) == 1 else mx.concatenate(outs, axis=0)
         return self.unembed_out(out.transpose(1, 0, 2)[None])
 
