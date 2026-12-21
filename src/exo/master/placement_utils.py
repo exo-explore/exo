@@ -348,9 +348,23 @@ def find_ip_prioritised(
     Priority: ethernet > wifi > unknown > thunderbolt
     """
     ips = list(_find_connection_ip(node_id, other_node_id, cycle_digraph))
+    other_network = node_network.get(other_node_id, NodeNetworkInfo())
+    if not ips:
+        has_reverse_socket = any(
+            isinstance(conn, SocketConnection)
+            for conn in cycle_digraph.get_all_connections_between(other_node_id, node_id)
+        )
+        if has_reverse_socket:
+            ips = [
+                iface.ip_address
+                for iface in other_network.interfaces
+                if iface.ip_address
+                and not iface.ip_address.startswith(("127.", "169.254."))
+                and iface.ip_address != "::1"
+                and not iface.ip_address.lower().startswith("fe80:")
+            ]
     if not ips:
         return None
-    other_network = node_network.get(other_node_id, NodeNetworkInfo())
     ip_to_type = {
         iface.ip_address: iface.interface_type for iface in other_network.interfaces
     }

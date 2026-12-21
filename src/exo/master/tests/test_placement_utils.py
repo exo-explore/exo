@@ -689,3 +689,44 @@ class TestCfgParallelPlacement:
         # First shard starts at 0, last shard ends at 57
         assert layer_ranges[0][0] == 0
         assert layer_ranges[-1][1] == 57
+
+
+def test_get_mlx_ring_hosts_resolves_unidirectional_left_neighbor_via_network():
+    from exo.master.placement_utils import get_mlx_ring_hosts_by_node
+    from exo.shared.topology import Cycle
+    from exo.shared.types.profiling import NetworkInterfaceInfo, NodeNetworkInfo
+
+    node_a = NodeId("node-a")
+    node_b = NodeId("node-b")
+    node_c = NodeId("node-c")
+
+    # Directed 3-cycle A -> B -> C -> A (left neighbor edges are reverse-only)
+    topology = Topology()
+    for n in (node_a, node_b, node_c):
+        topology.add_node(n)
+    topology.add_connection(Connection(source=node_a, sink=node_b, edge=create_socket_connection(1)))
+    topology.add_connection(Connection(source=node_b, sink=node_c, edge=create_socket_connection(2)))
+    topology.add_connection(Connection(source=node_c, sink=node_a, edge=create_socket_connection(3)))
+
+    def _net(ip_tb: str, ip_eth: str) -> NodeNetworkInfo:
+        return NodeNetworkInfo(
+            interfaces=[
+                NetworkInterfaceInfo(name="en0", ip_address=ip_eth, interface_type="ethernet"),
+                NetworkInterfaceInfo(name="bridge0", ip_address=ip_tb, interface_type="thunderbolt"),
+                NetworkInterfaceInfo(name="lo0", ip_address="127.0.0.1", interface_type="unknown"),
+            ]
+        )
+
+    node_network = {
+        node_a: _net("10.10.0.1", "192.168.1.1"),
+        node_b: _net("10.10.0.2", "192.168.1.2"),
+        node_c: _net("10.10.0.3", "192.168.1.3"),
+    }
+    cycle = Cycle(node_ids=[node_a, node_b, node_c])
+    hosts = get_mlx_ring_hosts_by_node(cycle, topology, 50000, node_network)
+
+    assert hosts[node_a][0].ip == "0.0.0.0"
+    # Left neighbor of A is C (only C -> A edge exists in topology), resolved via C's thunderbolt IP.
+    assert hosts[node_a][2].ip == "10.10.0.3"
+    # Left neighbor of B is A (A -> B edge), resolved via A's thunderbolt IP.
+    assert hosts[node_b][0].ip == "10.10.0.1"
