@@ -57,6 +57,9 @@ from exo.worker.disaggregated.server import (
 from exo.worker.engines.base import Builder, Engine
 from exo.worker.runner.bootstrap import logger
 
+# Below the supervisor's RUNNER_STALL_TIMEOUT, so a runner that is still stepping is never taken for stuck
+GENERATION_KEEPALIVE_SECONDS = 30.0
+
 PREFILL_PICKUP_TIMEOUT_SECONDS = 3
 PREFILL_FINISH_TIMEOUT_SECONDS = 300
 
@@ -342,11 +345,13 @@ class Runner:
 
         self.submit_generation(starting_task)
 
+        last_sent = time.monotonic()
         while self.active_tasks:
             results = self.generator.step()
 
             finished: list[TaskId] = []
             for task_id, result in results:
+                last_sent = time.monotonic()
                 match result:
                     case CancelledResponse():
                         # Said once, so the supervisor can forget the request
@@ -361,6 +366,13 @@ class Runner:
 
             for task_id in finished:
                 self.active_tasks.pop(task_id, None)
+
+            if time.monotonic() - last_sent > GENERATION_KEEPALIVE_SECONDS:
+                # Output parsers can hold tokens back for a long time (a long tool
+                # call is buffered whole); tell the supervisor we are still stepping
+                for task_id in self.active_tasks:
+                    self.send_task_status(task_id, TaskStatus.Running)
+                last_sent = time.monotonic()
 
             try:
                 item = self._work_queue.get_nowait()
