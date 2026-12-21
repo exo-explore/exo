@@ -1,7 +1,7 @@
-"""reasoning_effort for the Qwen3.8 chat template (Qwen3.8-27B and Qwen3.8-Flash-Next share
+"""reasoning_effort for Qwen4 MoE and the Qwen3.8 chat template (Qwen3.8-27B and Qwen3.8-Flash-Next share
 it byte for byte).
 
-With thinking on, the template accepts only "xhigh" (its default, which also adds an
+With thinking on, the Qwen3.8 template accepts only "xhigh" (its default, which also adds an
 instruction to think carefully), "medium" and "low" (which adds an instruction to keep
 thinking brief), and raises on any other value, so "minimal" and "high" made requests fail.
 With thinking off it ignores the effort.
@@ -19,14 +19,23 @@ _TEMPLATE_EFFORT: dict[ReasoningEffort, str] = {
 }
 
 
+def _qwen4_thinking_off(task_params: TextGenerationTaskParams) -> bool:
+    return (
+        task_params.enable_thinking is False
+        and task_params.model.lower() == "mlx-community/qwen4-35b-a3b-oq4e-mtp"
+    )
+
+
 def applies_to(task_params: TextGenerationTaskParams) -> bool:
     model = task_params.model.lower()
-    return "qwen3.8" in model or "qwen-3.8" in model
+    return "qwen3.8" in model or "qwen-3.8" in model or _qwen4_thinking_off(task_params)
 
 
 def template_effort(task_params: TextGenerationTaskParams) -> str | None:
-    """exo's level mapped onto the template's; None (the template's default) when unset or
-    when thinking is off."""
+    """Map Exo effort levels to the values accepted by the template."""
+    # Qwen4 rejects the API's normalized "none" even with enable_thinking=False.
+    if _qwen4_thinking_off(task_params):
+        return "off"
     effort = task_params.reasoning_effort
     if effort is None or task_params.enable_thinking is False:
         return None

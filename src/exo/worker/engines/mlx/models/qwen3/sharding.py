@@ -295,3 +295,20 @@ def fix_qwen4_exp_pipeline_shard(
     inner_model_instance.ssm_idx = next(
         (i for i, linear in enumerate(kinds) if linear), None
     )
+
+
+def fix_qwen4_moe_pipeline_shard(
+    model: nn.Module,
+    inner_model_instance: nn.Module,
+    layers: list[LayerCallable],
+    start_layer: int,
+    end_layer: int,
+) -> None:
+    """MLX-LM builds both mask caches from stage-local layer indices."""
+    kinds = [cast(str | None, getattr(layer, "layer_type", None)) for layer in layers]
+    if "full_attention" not in kinds or "linear_attention" not in kinds:
+        raise ValueError(
+            f"Qwen4 needs both attention types in [{start_layer}, {end_layer})"
+        )
+    inner_model_instance.first_attention = kinds.index("full_attention")
+    inner_model_instance.first_linear = kinds.index("linear_attention")

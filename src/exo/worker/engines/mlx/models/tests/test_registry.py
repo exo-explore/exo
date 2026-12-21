@@ -17,6 +17,7 @@ from typing import cast
 import mlx.nn as nn
 import mlx_lm.models
 import pytest
+from mlx_lm import utils as mlx_lm_utils
 from mlx_lm.models.deepseek_v3 import Model as DeepseekV3Model
 from mlx_lm.models.deepseek_v32 import Model as DeepseekV32Model
 from mlx_lm.models.flint import FlintModel as FlintInnerModel
@@ -83,6 +84,9 @@ from exo.worker.engines.mlx.models.nemotron_h.sharding import (
 )
 from exo.worker.engines.mlx.models.qwen3.sharding import (
     fix_pipeline_shard as qwen3_fixup,
+)
+from exo.worker.engines.mlx.models.qwen3.sharding import (
+    fix_qwen4_moe_pipeline_shard,
 )
 from exo.worker.engines.mlx.models.spec_registry import FAMILY_SPECS
 from exo.worker.engines.mlx.models.step.sharding import fix_pipeline_shard as step_fixup
@@ -407,6 +411,12 @@ def test_pipeline_fixups_cover_every_model_type_they_applied_to(
         _MLX_LM_MODEL_CLASSES[model_type]
     )
     fixup = None if architecture is None else architecture.fix_pipeline_shard
+    # MLX-LM exposes the Qwen4 MoE implementation under the qwen4_exp module.
+    if model_type == "qwen4_exp" and "qwen4_moe" in cast(
+        dict[str, str], mlx_lm_utils.MODEL_REMAPPING
+    ):
+        assert architecture is not None and architecture.model_type == "qwen4_moe"
+        expected.add(fix_qwen4_moe_pipeline_shard)
     assert expected == ({fixup} if fixup is not None else set())
 
 
@@ -417,6 +427,16 @@ def test_architectures_are_keyed_by_their_mlx_lm_model_type() -> None:
             if architecture.model_type in shipped:
                 # The family's own model.py, for a model mlx-lm doesn't have
                 assert architecture.model_class is shipped[architecture.model_type]
+            elif architecture.model_type == "qwen4_moe":
+                assert architecture.model_class is _MLX_LM_MODEL_CLASSES["qwen4_exp"]
+                assert (
+                    registry.get_model_classes({"model_type": "qwen4_moe"})[0]
+                    is architecture.model_class
+                )
+                assert (
+                    registry.get_model_classes({"model_type": "qwen4_exp"})[0]
+                    is not architecture.model_class
+                )
             else:
                 assert (
                     architecture.model_class.__module__

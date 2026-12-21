@@ -11,6 +11,7 @@ SPEC = FamilySpec(
             "qwen3_5",
             "qwen3_5_moe",
             "qwen4_exp",
+            "qwen4_moe",
         }
     ),
     tensor_parallel_architectures=frozenset(
