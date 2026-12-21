@@ -348,7 +348,9 @@ class ConfigData(BaseModel):
             data["num_hidden_layers"] = len(cast(list[object], block_types))
 
         vision_config = data.get("vision_config")
-        image_token_id = data.get("image_token_id")
+        image_token_id = data.get("image_token_id") or data.get(
+            "media_placeholder_token_id"
+        )
         if vision_config is not None and image_token_id is not None:
             model_type = str(
                 data.get("model_type", vision_config.get("model_type", ""))  # pyright: ignore[reportAny]

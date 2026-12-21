@@ -70,6 +70,9 @@ def _main_eos_token_ids(model_id: str) -> list[int] | None:
     model_id_lower = model_id.lower()
     if "kimi-k2" in model_id_lower:
         return [163586]
+    # Changed on purpose: Kimi K3.1 is new.
+    elif "kimi-k3.1" in model_id_lower or "kimi-k31" in model_id_lower:
+        return [163586, 163585]
     elif "glm-5" in model_id_lower:
         # 154820: <|endoftext|>, 154827: <|user|>, 154829: <|observation|>
         return [154820, 154827, 154829]
@@ -173,6 +176,7 @@ _ADDED_TENSOR_ARCHITECTURES = frozenset(
     {
         "DeepseekV41ForCausalLM",
         "Glm5NextForConditionalGeneration",
+        "KimiK31ForConditionalGeneration",
         "Qwen4ExpForConditionalGeneration",
     }
 )
@@ -208,6 +212,7 @@ def test_supports_tensor_is_unchanged(architectures: list[str] | None) -> None:
 
 _EOS_FRAGMENTS = [
     "kimi-k2",
+    "kimi-k3.1",
     "glm-5",
     "glm",
     "gpt-oss",

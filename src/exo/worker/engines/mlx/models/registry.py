@@ -34,6 +34,7 @@ from exo.worker.engines.mlx.models.gpt_oss.family import FAMILY as GPT_OSS
 from exo.worker.engines.mlx.models.hy_v3.family import FAMILY as HY_V3
 from exo.worker.engines.mlx.models.inkling.family import FAMILY as INKLING
 from exo.worker.engines.mlx.models.kimi.family import FAMILY as KIMI
+from exo.worker.engines.mlx.models.kimi_k31.family import FAMILY as KIMI_K31
 from exo.worker.engines.mlx.models.laguna.family import FAMILY as LAGUNA
 from exo.worker.engines.mlx.models.llama.family import FAMILY as LLAMA
 from exo.worker.engines.mlx.models.minimax.family import FAMILY as MINIMAX
@@ -47,6 +48,7 @@ from exo.worker.engines.mlx.models.step.family import FAMILY as STEP
 # loaders) are tried in this order, first match wins.
 FAMILIES: tuple[ModelFamily, ...] = (
     KIMI,
+    KIMI_K31,
     GLM,
     GPT_OSS,
     QWEN3,

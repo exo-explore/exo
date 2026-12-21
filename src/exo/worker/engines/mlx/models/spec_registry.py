@@ -15,6 +15,7 @@ from exo.worker.engines.mlx.models.gpt_oss.spec import SPEC as GPT_OSS
 from exo.worker.engines.mlx.models.hy_v3.spec import SPEC as HY_V3
 from exo.worker.engines.mlx.models.inkling.spec import SPEC as INKLING
 from exo.worker.engines.mlx.models.kimi.spec import SPEC as KIMI
+from exo.worker.engines.mlx.models.kimi_k31.spec import SPEC as KIMI_K31
 from exo.worker.engines.mlx.models.laguna.spec import SPEC as LAGUNA
 from exo.worker.engines.mlx.models.llama.spec import SPEC as LLAMA
 from exo.worker.engines.mlx.models.minimax.spec import SPEC as MINIMAX
@@ -29,6 +30,7 @@ from exo.worker.engines.mlx.models.step.spec import SPEC as STEP
 # keeps the precedence those rules had before they moved into the family folders.
 FAMILY_SPECS: tuple[FamilySpec, ...] = (
     KIMI,
+    KIMI_K31,
     GLM,
     GPT_OSS,
     QWEN3,

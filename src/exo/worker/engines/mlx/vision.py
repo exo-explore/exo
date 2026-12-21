@@ -13,6 +13,12 @@ from typing import TYPE_CHECKING, Any, cast
 
 if TYPE_CHECKING:
     from mlx_vlm.utils import ImageProcessor
+
+    from exo.worker.engines.mlx.models.kimi_k31.vision import (
+        KimiImage,
+        KimiK31ImageProcessor,
+        KimiVision,
+    )
 import mlx.core as mx
 import mlx.nn as nn
 import numpy as np
@@ -29,6 +35,7 @@ from exo.shared.models.model_cards import VisionCardConfig
 from exo.shared.types.common import ModelId
 from exo.shared.types.text_generation import Base64Image, TextGenerationTaskParams
 from exo.worker.engines.mlx.cache import encode_prompt
+from exo.worker.engines.mlx.models.registry import keeps_think_tags
 from exo.worker.engines.mlx.models.spec_registry import mlx_vlm_model_type_aliases
 from exo.worker.engines.mlx.types import Model
 from exo.worker.engines.mlx.utils_mlx import (
@@ -157,6 +164,8 @@ def _format_vlm_messages(
     messages: list[dict[str, Any]],
     model_type: str,
 ) -> list[dict[str, Any]]:
+    if model_type == "kimi_k31":
+        return messages
     formatted: list[dict[str, Any]] = []
     for msg in messages:
         role: str = str(msg.get("role", "user"))  # type: ignore
@@ -228,6 +237,8 @@ class VisionEncoder:
         self._vision_tower: nn.Module | None = None
         self._projector: nn.Module | None = None
         self._processor: "ImageProcessor | None" = None
+        self._kimi_k31_vision: "KimiVision | None" = None
+        self._kimi_k31_processor: "KimiK31ImageProcessor | None" = None
         self._spatial_merge_size: int = 2
         self._merge_kernel_size: list[int] | None = None
         self._needs_nhwc: bool = False
@@ -297,6 +308,19 @@ class VisionEncoder:
         self._loaded = True
 
     def _load_weights(self) -> None:
+        if self._config.model_type == "kimi_k31":
+            from exo.worker.engines.mlx.models.kimi_k31.vision import (
+                KimiK31ImageProcessor,
+                KimiVision,
+            )
+
+            logger.info(f"Loading Kimi K3.1 vision weights from {self._model_path}")
+            self._kimi_k31_vision = KimiVision.load(self._model_path)
+            self._kimi_k31_processor = KimiK31ImageProcessor.from_model_path(
+                self._model_path
+            )
+            return
+
         _patch_video_processor()
         logger.info(f"Loading vision weights from {self._model_path}")
         config = self._load_config_json()
@@ -506,6 +530,20 @@ class VisionEncoder:
 
     def encode_images(self, images: list[Base64Image]) -> tuple[mx.array, list[int]]:
         self.ensure_loaded()
+        if (
+            self._kimi_k31_vision is not None
+            and self._kimi_k31_processor is not None
+        ):
+            pil_images = [decode_base64_image(b64) for b64 in images]
+            kimi_images: list[KimiImage] = []
+            n_tokens_per_image: list[int] = []
+            for idx, img in enumerate(pil_images):
+                logger.info(f"Image {idx}: {img.width}x{img.height} mode={img.mode}")
+                kimi_img, _w, _h = self._kimi_k31_processor.preprocess(img)
+                kimi_images.append(kimi_img)
+                n_tokens_per_image.append(kimi_img.num_tokens)
+            return self._kimi_k31_vision(kimi_images), n_tokens_per_image
+
         assert self._vision_tower is not None
         assert self._processor is not None
 
@@ -794,20 +832,47 @@ class VisionProcessor:
             chat_template_messages, self.vision_config.model_type
         )
 
-        prompt = build_vision_prompt(
-            tokenizer,
-            formatted_messages,
-            n_tokens_per_image,
-            image_token,
-            task_params,
-        )
+        if self.vision_config.model_type == "kimi_k31":
+            from exo.worker.engines.mlx.models.kimi_k31.encoding import (
+                IMAGE_PLACEHOLDER as KIMI_K31_IMAGE_PLACEHOLDER,
+            )
+            from exo.worker.engines.mlx.models.kimi_k31.vision import (
+                KimiK31ImageProcessor,
+            )
+
+            raw_prompt = render_chat_template(
+                tokenizer,
+                formatted_messages,
+                task_params,
+                model_type="kimi_k31",
+            )
+            parts = raw_prompt.split(KIMI_K31_IMAGE_PLACEHOLDER)
+            pil_sizes = [decode_base64_image(b64).size for b64 in images]
+            expanded: list[str] = [parts[0]]
+            for idx, part in enumerate(parts[1:]):
+                w, h = pil_sizes[idx] if idx < len(pil_sizes) else (0, 0)
+                n_tok = (
+                    n_tokens_per_image[idx] if idx < len(n_tokens_per_image) else 1
+                )
+                expanded.append(KimiK31ImageProcessor.image_prompt(w, h, n_tok))
+                expanded.append(part)
+            prompt = "".join(expanded)
+        else:
+            prompt = build_vision_prompt(
+                tokenizer,
+                formatted_messages,
+                n_tokens_per_image,
+                image_token,
+                task_params,
+            )
 
         logger.info(
             f"Expanded prompt has {prompt.count(image_token)} image_token occurrences, total len={len(prompt)}"
         )
 
         prompt_tokens: mx.array = encode_prompt(tokenizer, prompt)
-        prompt_tokens = fix_unmatched_think_end_tokens(prompt_tokens, tokenizer)
+        if not keeps_think_tags(task_params, self.vision_config.model_type):
+            prompt_tokens = fix_unmatched_think_end_tokens(prompt_tokens, tokenizer)
         n_image_tokens = int(
             mx.sum(mx.equal(prompt_tokens, self.vision_config.image_token_id)).item()
         )
