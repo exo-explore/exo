@@ -1,4 +1,5 @@
 from exo.shared.apply import apply_node_timed_out
+from exo.shared.types.backends import Backend
 from exo.shared.types.common import NodeId
 from exo.shared.types.events import NodeTimedOut
 from exo.shared.types.profiling import NodeIdentity
@@ -21,3 +22,14 @@ def test_a_timed_out_node_is_forgotten_with_its_identity():
     assert dict(new_state.node_identities) == {
         staying: NodeIdentity(friendly_name="Mac Studio")
     }
+
+
+def test_a_timed_out_node_is_forgotten_with_its_backends():
+    """A node that times out leaves no backends behind: a restarted node comes back with a new id,
+    so every restart otherwise added an entry to the state for good."""
+    gone, staying = NodeId("gone"), NodeId("staying")
+    state = State(node_backends={gone: [Backend.MlxCuda], staying: [Backend.MlxMetal]})
+
+    new_state = apply_node_timed_out(NodeTimedOut(node_id=gone), state)
+
+    assert dict(new_state.node_backends) == {staying: [Backend.MlxMetal]}
