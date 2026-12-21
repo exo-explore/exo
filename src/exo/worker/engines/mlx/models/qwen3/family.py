@@ -1,6 +1,8 @@
 from pathlib import Path
+from typing import cast
 
 import mlx.nn as nn
+from mlx_lm import utils as mlx_lm_utils
 from mlx_lm.models.qwen3 import Model as Qwen3Model
 from mlx_lm.models.qwen3_5 import Model as Qwen3_5TextModel
 from mlx_lm.models.qwen3_5_moe import Model as Qwen3_5MoeModel
@@ -23,6 +25,7 @@ from exo.worker.engines.mlx.models.qwen3.sharding import (
     QwenShardingStrategy,
     fix_pipeline_shard,
     fix_qwen4_exp_pipeline_shard,
+    fix_qwen4_moe_pipeline_shard,
 )
 from exo.worker.engines.mlx.models.qwen3.spec import SPEC
 
@@ -30,6 +33,26 @@ from exo.worker.engines.mlx.models.qwen3.spec import SPEC
 def _attach_ngram_table(model: nn.Module, model_path: Path) -> None:
     assert isinstance(model, Qwen4ExpModel)
     model.attach_ngram_table(model_path)
+
+
+def _qwen4_moe_architectures() -> tuple[Architecture, ...]:
+    # The pinned MLX-LM predates the qwen4_moe -> qwen4_exp alias.
+    if (
+        cast(dict[str, str], mlx_lm_utils.MODEL_REMAPPING).get("qwen4_moe")
+        != "qwen4_exp"
+    ):
+        return ()
+    model_class, _ = mlx_lm_utils._get_classes(  # pyright: ignore[reportPrivateUsage]
+        {"model_type": "qwen4_moe"}
+    )
+    return (
+        Architecture(
+            model_type="qwen4_moe",
+            model_class=model_class,
+            fix_pipeline_shard=fix_qwen4_moe_pipeline_shard,
+            batched_generation=False,
+        ),
+    )
 
 
 FAMILY = ModelFamily(
@@ -70,6 +93,7 @@ FAMILY = ModelFamily(
             model_class=Qwen3VLModel,
             tensor_parallel=QwenShardingStrategy,
         ),
+        *_qwen4_moe_architectures(),
         # Qwen3.8-Flash-Next
         Architecture(
             model_type="qwen4_exp",
@@ -83,7 +107,7 @@ FAMILY = ModelFamily(
             batched_generation=False,
         ),
     ),
-    # mlx-lm has no qwen4_exp: the model is in this folder's qwen4_exp.py
+    # Qwen3.8 keeps Exo's implementation even when MLX-LM has its own qwen4_exp.
     model_classes=(
         ModelClasses(
             model_type="qwen4_exp",
