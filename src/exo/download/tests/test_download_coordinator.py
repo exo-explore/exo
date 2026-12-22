@@ -237,3 +237,61 @@ async def test_waiting_until_idle_needs_the_cancels_answer(
         await node.cancel(REPO)
         with pytest.raises(AssertionError, match="didn't register and then stop"):
             await node.wait_until_idle(REPO, timeout=0.3)
+
+
+async def test_cancel_does_not_deadlock_when_download_stop_times_out(
+    hub: FakeHub, repo: FakeRepo, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import threading
+
+    import anyio
+
+    from exo.download.coordinator import DownloadCoordinator, _Model, _Running
+    from exo.download.tests.fake_hub import model_repo_files
+    from exo.shared.types.worker.downloads import DownloadFailed
+
+    second_id = "fake-org/second"
+    second_repo = hub.add_repo(FakeRepo(second_id, model_repo_files(second_id)))
+
+    started = asyncio.Event()
+    release = threading.Event()
+    real_fetch = DownloadCoordinator._fetch  # pyright: ignore[reportPrivateUsage]
+
+    async def fetch_or_hang(
+        self: DownloadCoordinator, model: _Model, running: _Running
+    ) -> object:
+        if model.shard.model_card.model_id == REPO:
+            started.set()
+            await anyio.to_thread.run_sync(
+                lambda: release.wait(timeout=5.0), abandon_on_cancel=False
+            )
+            return tmp_path
+        return await real_fetch(self, model, running)
+
+    real_stop = DownloadCoordinator._stop  # pyright: ignore[reportPrivateUsage]
+
+    async def fast_stop(self: DownloadCoordinator, model: _Model) -> None:
+        self.stop_timeout = 0.05
+        await real_stop(self, model)
+
+    monkeypatch.setattr(DownloadCoordinator, "_stop", fast_stop)
+    monkeypatch.setattr(DownloadCoordinator, "_fetch", fetch_or_hang)
+
+    async with DownloadNode(
+        hub, tmp_path, [card_for(repo), card_for(second_repo)], worker=False
+    ) as node:
+        await node.start_download(REPO)
+        await started.wait()
+
+        with anyio.fail_after(2.0):
+            await node.cancel(REPO)
+            await node.start_download(second_id)
+            await node.wait_for(second_id, DownloadCompleted)
+
+        release.set()
+        await asyncio.sleep(0.05)
+        assert not any(
+            isinstance(s, (DownloadCompleted, DownloadFailed))
+            for s in node.statuses(REPO)
+        )
+

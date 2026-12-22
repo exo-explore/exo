@@ -95,6 +95,7 @@ class DownloadCoordinator:
     download_command_receiver: Receiver[ForwarderDownloadCommand]
     event_sender: Sender[Event]
     offline: bool = False
+    stop_timeout: float = 5.0
 
     _models: dict[ModelId, _Model] = field(init=False, default_factory=dict)
     _locks: Locks = field(init=False, default_factory=Locks)
@@ -251,7 +252,16 @@ class DownloadCoordinator:
         running = model.running
         if running is not None:
             running.scope.cancel()
-            await running.done.wait()
+            with anyio.move_on_after(self.stop_timeout):
+                await running.done.wait()
+            if not running.done.is_set():
+                logger.warning(
+                    f"Download of {model.shard.model_card.model_id} did not stop "
+                    f"within {self.stop_timeout}s; abandoning handle"
+                )
+                running.stopped = True
+                if model.running is running:
+                    model.running = None
 
     async def _download(self, model: _Model, running: _Running) -> None:
         card = model.shard.model_card
@@ -267,6 +277,7 @@ class DownloadCoordinator:
             logger.opt(exception=error).error(f"Download of {card.model_id} failed")
             outcome = f"Download failed unexpectedly: {type(error).__name__}."
         finally:
+            abandoned = running.stopped
             running.stopped = True
             with anyio.CancelScope(shield=True):
                 async with running.reporting:
@@ -274,6 +285,8 @@ class DownloadCoordinator:
             if model.running is running:
                 model.running = None
             running.done.set()
+        if abandoned or running.scope.cancel_called:
+            return
         match outcome:
             case None:
                 pass  # cancelled; whoever cancelled reports the new status
