@@ -689,3 +689,46 @@ class TestCfgParallelPlacement:
         # First shard starts at 0, last shard ends at 57
         assert layer_ranges[0][0] == 0
         assert layer_ranges[-1][1] == 57
+
+
+def test_heterogeneous_layer_allocation_respects_per_node_memory_ceiling():
+    # Regression test for false OOM when remainder rounding assigns an extra layer
+    # to a tight node even though another node has spare headroom.
+    node_a = NodeId("node-a")
+    node_b = NodeId("node-b")
+    node_c = NodeId("node-c")
+
+    topology = Topology()
+    for n in (node_a, node_b, node_c):
+        topology.add_node(n)
+    topology.add_connection(Connection(source=node_a, sink=node_b, edge=create_socket_connection(1)))
+    topology.add_connection(Connection(source=node_b, sink=node_c, edge=create_socket_connection(2)))
+    topology.add_connection(Connection(source=node_c, sink=node_a, edge=create_socket_connection(3)))
+
+    # 60-layer, 208.5 GB model -> 3.475 GB/layer.
+    # Node caps: [12, 14, 34] layers -> sum = 60 layers.
+    # Unconstrained remainder rounding would assign [13, 14, 33] (45.18 GB > 44.0 GB on node-a).
+    node_memory = {
+        node_a: create_node_memory(Memory.from_mb(44_000).in_bytes),
+        node_b: create_node_memory(Memory.from_mb(51_000).in_bytes),
+        node_c: create_node_memory(Memory.from_mb(118_500).in_bytes),
+    }
+    model_card = ModelCard(
+        model_id=ModelId("qwen3.5-397b-test"),
+        n_layers=60,
+        storage_size=Memory.from_mb(208_500),
+        hidden_size=4096,
+        supports_tensor=False,
+        tasks=[ModelTask.TextGeneration],
+        backends=[Backend.MlxMetal],
+    )
+    cycle = [c for c in topology.get_cycles() if len(c) == 3][0]
+    assignments = get_shard_assignments(model_card, cycle, Sharding.Pipeline, node_memory)
+    layers_by_node = {
+        shard.node_id if hasattr(shard, "node_id") else next(k for k, v in assignments.node_to_runner.items() if assignments.runner_to_shard[v] == shard): (shard.end_layer - shard.start_layer)
+        for shard in assignments.runner_to_shard.values()
+    }
+    assert sum(layers_by_node.values()) == 60
+    assert layers_by_node[node_a] <= 12
+    assert layers_by_node[node_b] <= 14
+    assert layers_by_node[node_c] <= 34
