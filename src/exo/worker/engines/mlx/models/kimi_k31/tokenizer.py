@@ -21,6 +21,7 @@ from exo.worker.engines.mlx.models.kimi_k31.encoding import (
     CLOSE_TOKEN,
     OPEN_TOKEN,
     SEP_TOKEN,
+    render_chat,
 )
 
 DEFAULT_EOS_TOKEN_IDS: tuple[int, ...] = (163586, 163585)  # <|end_of_msg|>, [EOS]
@@ -207,6 +208,33 @@ class KimiK31TikToken:
         for token_bytes, idx in self._mergeable_ranks.items():
             vocab[token_bytes.decode("latin-1")] = idx
         return vocab
+
+    def apply_chat_template(
+        self,
+        conversation: list[dict[str, Any]],
+        tools: list[dict[str, Any]] | None = None,
+        *,
+        add_generation_prompt: bool = True,
+        tokenize: bool = False,
+        enable_thinking: bool | None = None,
+        thinking: bool | None = None,
+        thinking_effort: str | None = None,
+        tool_choice: str | None = None,
+        response_format: object = None,
+        **_kwargs: object,
+    ) -> str | list[int]:
+        """Render XTML via ``render_chat``; mlx-lm's ``TokenizerWrapper`` requires it."""
+        resolved = enable_thinking if enable_thinking is not None else thinking
+        text = render_chat(
+            conversation,
+            tools,
+            add_generation_prompt=add_generation_prompt,
+            thinking=resolved is not False,
+            thinking_effort=thinking_effort,
+            tool_choice=tool_choice,
+            response_format=response_format,
+        )
+        return self.encode(text) if tokenize else text
 
 
 class KimiK31TokenizerWrapper(TokenizerWrapper):
