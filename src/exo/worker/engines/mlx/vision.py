@@ -50,9 +50,13 @@ def _torch_tensor_to_mx(
     return mx.array(tensor.numpy())  # type: ignore
 
 
-def _load_auto_image_processor(repo: str) -> "ImageProcessor":
+def _load_auto_image_processor(
+    repo: str, *, trust_remote_code: bool = False
+) -> "ImageProcessor":
     try:
-        return AutoImageProcessor.from_pretrained(repo, trust_remote_code=True)  # type: ignore
+        return AutoImageProcessor.from_pretrained(  # type: ignore
+            repo, trust_remote_code=trust_remote_code
+        )
     except ValueError:
         # Some conversions (e.g. mlx-community's Qwen3.8) name an image processor
         # class in processor_config.json that this transformers release does not
@@ -221,8 +225,15 @@ class VisionResult:
 
 
 class VisionEncoder:
-    def __init__(self, config: VisionCardConfig, model_id: ModelId):
+    def __init__(
+        self,
+        config: VisionCardConfig,
+        model_id: ModelId,
+        *,
+        trust_remote_code: bool = False,
+    ):
         self._config = config
+        self._trust_remote_code = trust_remote_code
         self._main_model_path = build_model_path(model_id)
         self._model_path = build_model_path(ModelId(config.weights_repo))
         self._vision_tower: nn.Module | None = None
@@ -371,7 +382,9 @@ class VisionEncoder:
         if image_proc is not None:
             self._processor = image_proc
         else:
-            self._processor = _load_auto_image_processor(repo)
+            self._processor = _load_auto_image_processor(
+                repo, trust_remote_code=self._trust_remote_code
+            )
         if processor_repo:
             self._merge_kernel_size = vision_cfg.get("merge_kernel_size", [2, 2])  # type: ignore
             self._needs_nhwc = True
@@ -745,9 +758,17 @@ class VisionProcessor:
     4. Provide media regions for prefix caching
     """
 
-    def __init__(self, config: VisionCardConfig, model_id: ModelId):
+    def __init__(
+        self,
+        config: VisionCardConfig,
+        model_id: ModelId,
+        *,
+        trust_remote_code: bool = False,
+    ):
         self.vision_config = config
-        self._encoder = VisionEncoder(config, model_id)
+        self._encoder = VisionEncoder(
+            config, model_id, trust_remote_code=trust_remote_code
+        )
         self._feature_cache: dict[str, tuple[mx.array, list[int]]] = {}
         self._feature_cache_max = 32
 

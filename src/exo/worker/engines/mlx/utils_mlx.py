@@ -277,7 +277,9 @@ def load_mlx_items(
         vision_start_time = time.perf_counter()
         try:
             vision_processor: VisionProcessor | None = VisionProcessor(
-                vision_config, bound_instance.bound_shard.model_card.model_id
+                vision_config,
+                bound_instance.bound_shard.model_card.model_id,
+                trust_remote_code=bound_instance.bound_shard.model_card.trust_remote_code,
             )
             vision_processor.load()
             logger.info(
