@@ -3,7 +3,9 @@ from typing import Any, cast
 
 import mlx.core as mx
 import pytest
+from mlx_lm.models.cache import KVCache
 
+from exo.worker.engines.mlx.cache import KVPrefixCache, snapshot_ssm_states
 from exo.worker.engines.mlx.models.kimi_k31.model import (
     DSACache,
     KimiK31DSAAttention,
@@ -105,6 +107,35 @@ def test_prefill_chunked_and_decode_match_and_dsa_cache_trims() -> None:
     assert trimmed == 2
     assert cache_full[2].offset == 6
     assert cache_full[2].size() == 6
+
+
+def test_prefix_cache_restores_a_partly_matching_prompt() -> None:
+    model = _build_tiny_model(seed=21, index_topk=4)
+    first = mx.array([1, 5, 9, 12, 3, 7, 15, 2], dtype=mx.int32)
+    # Shares its first 6 tokens with the cached prompt; the nearest snapshot is at 5
+    second = mx.array([1, 5, 9, 12, 3, 7, 20, 21, 22], dtype=mx.int32)
+
+    cache = model.make_cache()
+    mx.eval(model(first[None, :5], cache=cache))
+    snapshot = snapshot_ssm_states(cache)
+    mx.eval(model(first[None, 5:], cache=cache))
+    prefix_cache = KVPrefixCache(None)
+    prefix_cache.add_kv_cache(first, cache, [snapshot])
+
+    restored, remaining, index, is_exact = prefix_cache.get_kv_cache(model, second)
+    assert index == 0
+    assert not is_exact
+    assert remaining.tolist() == second[5:].tolist()
+    dsa_cache = restored[2]
+    assert isinstance(dsa_cache, DSACache)
+    assert [cast(KVCache, dsa_cache[i]).offset for i in range(2)] == [5, 5]
+
+    from_prefix = model(remaining[None], cache=restored)
+    from_scratch = model(second[None], cache=model.make_cache())
+    mx.eval(from_prefix, from_scratch)
+    assert mx.allclose(
+        from_scratch[:, 5:, :], from_prefix, atol=1e-4, rtol=1e-3
+    ).item()
 
 
 def test_input_embeddings_matches_token_lookup() -> None:

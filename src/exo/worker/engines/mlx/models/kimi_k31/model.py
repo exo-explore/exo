@@ -64,6 +64,12 @@ class DSACache(CacheList):
     def offset(self) -> int:  # pyright: ignore[reportIncompatibleVariableOverride]
         return self._mla().offset
 
+    @offset.setter
+    def offset(self, value: int) -> None:
+        # The prefix cache sets the offset after trimming an entry to a shared prefix
+        for i in range(2):
+            cast(KVCache, self[i]).offset = value
+
     def size(self) -> int:
         return self._mla().offset
 
