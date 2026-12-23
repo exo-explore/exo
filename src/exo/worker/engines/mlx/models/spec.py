@@ -39,6 +39,10 @@ class PlacementRules:
     # Tensor parallelism needs num_key_value_heads to divide by the node count, unless the
     # family's strategy doesn't split KV heads.
     tensor_parallel_splits_kv_heads: bool = True
+    # Tensor parallelism needs hidden_size to divide by the node count, unless the family's
+    # strategy only splits heads and intermediate sizes (list those in
+    # tensor_parallel_divides instead).
+    tensor_parallel_splits_hidden: bool = True
     # Numbers the node count must divide for tensor parallelism, beyond hidden_size and the
     # KV heads: e.g. attention head groups the family's strategy splits whole.
     tensor_parallel_divides: tuple[int, ...] = ()

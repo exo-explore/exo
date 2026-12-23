@@ -281,6 +281,7 @@ class ModelCard(FrozenModel):
             storage_size=mem_size_bytes,
             n_layers=num_layers,
             hidden_size=config_data.hidden_size or 0,
+            model_type=config_data.model_type,
             supports_tensor=config_data.supports_tensor,
             num_key_value_heads=config_data.num_key_value_heads,
             context_length=config_data.max_position_embeddings,
@@ -308,6 +309,8 @@ class ConfigData(BaseModel):
     model_config = {"extra": "ignore"}  # Allow unknown fields
 
     architectures: list[str] | None = None
+    # The checkpoint's own model_type, not the language model's under text_config.
+    model_type: str | None = None
     hidden_size: Annotated[int, Field(ge=0)] | None = None
     num_key_value_heads: PositiveInt | None = None
     layer_count: int = Field(validation_alias=AliasChoices(*_LAYER_COUNT_KEYS))

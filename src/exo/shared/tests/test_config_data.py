@@ -63,6 +63,11 @@ def test_omni_checkpoints_are_described_by_their_language_model() -> None:
     assert data.vision is None
 
 
+def test_model_type_is_the_checkpoints_own() -> None:
+    assert _parse(ULTRA).model_type == "nemotron_h"
+    assert _parse(SUPER_VL).model_type == "nemotron_h_omni"
+
+
 def test_an_explicit_layer_count_wins() -> None:
     data = _parse({**ULTRA, "num_hidden_layers": 4})
     assert data.layer_count == 4

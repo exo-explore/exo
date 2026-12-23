@@ -23,9 +23,10 @@ class KimiK31ShardingStrategy(TensorParallelShardingStrategy):
         linear_cfg = targs.linear_attn_config or {}
         kda_heads = int(linear_cfg.get("num_heads", targs.num_attention_heads))
         for name, count in (
-            ("hidden_size", targs.hidden_size),
             ("attention heads", targs.num_attention_heads),
             ("KDA heads", kda_heads),
+            ("moe_intermediate_size", targs.moe_intermediate_size or 0),
+            ("intermediate_size", targs.intermediate_size),
         ):
             if count % self.N != 0:
                 raise ValueError(
