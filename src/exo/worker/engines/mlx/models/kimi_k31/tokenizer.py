@@ -209,6 +209,9 @@ class KimiK31TikToken:
             vocab[token_bytes.decode("latin-1")] = idx
         return vocab
 
+    def __len__(self) -> int:
+        return self.vocab_size
+
     def apply_chat_template(
         self,
         conversation: list[dict[str, Any]],

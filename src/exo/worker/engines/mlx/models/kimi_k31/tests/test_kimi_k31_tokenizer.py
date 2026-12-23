@@ -68,3 +68,9 @@ def test_wraps_in_mlx_lm_tokenizer_wrapper(model_path: Path) -> None:
         _MESSAGES, tokenize=False, enable_thinking=False
     )
     assert text == render_chat(_MESSAGES, thinking=False)
+
+
+def test_wrapper_is_truthy_and_has_a_length(model_path: Path) -> None:
+    wrapper = load_tokenizer(model_path, None)
+    assert len(wrapper) == 256 + 256
+    assert wrapper
