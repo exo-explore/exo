@@ -357,11 +357,12 @@ def place_instance(
             )
         # TODO: the condition here for tensor parallel is not correct, but it works good enough for now.
         splits_kv_heads = placement_rules.tensor_parallel_splits_kv_heads
+        splits_hidden = placement_rules.tensor_parallel_splits_hidden
         kv_heads = request.model_card.num_key_value_heads
         cycles_with_sufficient_memory = [
             cycle
             for cycle in cycles_with_sufficient_memory
-            if request.model_card.hidden_size % len(cycle) == 0
+            if (not splits_hidden or request.model_card.hidden_size % len(cycle) == 0)
             and (not splits_kv_heads or kv_heads is None or kv_heads % len(cycle) == 0)
             and all(
                 number % len(cycle) == 0

@@ -77,6 +77,7 @@ from exo.worker.engines.mlx.models.laguna.sharding import (
 )
 from exo.worker.engines.mlx.models.llama.parser import parse_llama3
 from exo.worker.engines.mlx.models.minimax.parser import parse_minimax_m3
+from exo.worker.engines.mlx.models.kimi_k31.parser import parse_kimi_k31
 from exo.worker.engines.mlx.models.muse_spark.parser import parse_muse_spark
 from exo.worker.engines.mlx.models.nemotron_h.sharding import (
     fix_pipeline_shard as nemotron_h_fixup,
@@ -188,6 +189,8 @@ def _main_output_parser(
 
 
 def _main_prompt_encoder(model: str) -> str | None:
+    if "kimi-k3.1" in model.lower() or "kimi-k31" in model.lower():
+        return "kimi_k31"
     if "deepseek-v3.2" in model.lower():
         return "deepseek_v32"
     # Changed on purpose: DeepSeek V4.1 has its own prompt format (main gave it V4's).
@@ -204,6 +207,12 @@ def _main_prepares_gpt_oss_messages(model: str) -> bool:
 
 def _main_loads_kimi_tokenizer(model_id: str) -> bool:
     return "kimi-k2" in model_id.lower()
+
+
+def _loads_kimi_k31_tokenizer(model_id: str) -> bool:
+    # Changed on purpose: Kimi K3.1 is new and ships a TikToken tokenizer.
+    model_lower = model_id.lower()
+    return "kimi-k3.1" in model_lower or "kimi-k31" in model_lower
 
 
 def _loads_hy3_tokenizer(model_id: str) -> bool:
@@ -330,6 +339,7 @@ _MODEL_IDS = _card_ids() + [
     "deepseek-ai/DeepSeek-V4.1-Flash",
     "someone/gpt-oss-deepseek-v3.2-kimi-k2",
     "moonshotai/Kimi-K2-Instruct",
+    "moonshotai/Kimi-K3.1-Pro",
     "mlx-community/DeepSeek-V3.2-Speciale-4bit",
     "thinkingmachines/Inkling-Small",
 ]
@@ -341,6 +351,7 @@ def _parser_name(parse: object) -> str:
         ("parse_deepseek_v32", parse_deepseek_v32),
         ("parse_deepseek_v4", parse_deepseek_v4),
         ("parse_inkling", parse_inkling),
+        ("parse_kimi_k31", parse_kimi_k31),
         ("parse_minimax_m3", parse_minimax_m3),
         ("parse_muse_spark", parse_muse_spark),
         ("parse_llama3", parse_llama3),
@@ -446,6 +457,7 @@ def test_model_id_hooks_are_unchanged(model_id: str) -> None:
         assert encoder is None
     else:
         family_name = {
+            "kimi_k31": "kimi_k31",
             "deepseek_v32": "deepseek_v3",
             "deepseek_v4": "deepseek_v4",
             "deepseek_v41": "deepseek_v41",
@@ -467,7 +479,9 @@ def test_model_id_hooks_are_unchanged(model_id: str) -> None:
 
     loader = registry.tokenizer_loader_for(ModelId(model_id))
     assert (loader is not None) == (
-        _main_loads_kimi_tokenizer(model_id) or _loads_hy3_tokenizer(model_id)
+        _main_loads_kimi_tokenizer(model_id)
+        or _loads_kimi_k31_tokenizer(model_id)
+        or _loads_hy3_tokenizer(model_id)
     )
 
 

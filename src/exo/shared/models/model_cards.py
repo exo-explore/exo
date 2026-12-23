@@ -281,6 +281,7 @@ class ModelCard(FrozenModel):
             storage_size=mem_size_bytes,
             n_layers=num_layers,
             hidden_size=config_data.hidden_size or 0,
+            model_type=config_data.model_type,
             supports_tensor=config_data.supports_tensor,
             num_key_value_heads=config_data.num_key_value_heads,
             context_length=config_data.max_position_embeddings,
@@ -308,6 +309,10 @@ class ConfigData(BaseModel):
     model_config = {"extra": "ignore"}  # Allow unknown fields
 
     architectures: list[str] | None = None
+    # The checkpoint's own architectures and model_type, not the language model's under
+    # text_config.
+    checkpoint_architectures: list[str] | None = None
+    model_type: str | None = None
     hidden_size: Annotated[int, Field(ge=0)] | None = None
     num_key_value_heads: PositiveInt | None = None
     layer_count: int = Field(validation_alias=AliasChoices(*_LAYER_COUNT_KEYS))
@@ -316,10 +321,11 @@ class ConfigData(BaseModel):
 
     @property
     def supports_tensor(self) -> bool:
-        return (
-            self.architectures is not None
-            and len(self.architectures) == 1
-            and self.architectures[0] in tensor_parallel_architectures()
+        return any(
+            architectures is not None
+            and len(architectures) == 1
+            and architectures[0] in tensor_parallel_architectures()
+            for architectures in (self.architectures, self.checkpoint_architectures)
         )
 
     @model_validator(mode="before")
@@ -328,6 +334,7 @@ class ConfigData(BaseModel):
         # The language model's config: `text_config` in most multimodal checkpoints,
         # `llm_config` in NVIDIA's Nemotron-H Omni ones.
         text_config = data.get("text_config") or data.get("llm_config")
+        data["checkpoint_architectures"] = data.get("architectures")
         if text_config is not None:
             for field in [
                 "architectures",
@@ -348,7 +355,9 @@ class ConfigData(BaseModel):
             data["num_hidden_layers"] = len(cast(list[object], block_types))
 
         vision_config = data.get("vision_config")
-        image_token_id = data.get("image_token_id")
+        image_token_id = data.get("image_token_id") or data.get(
+            "media_placeholder_token_id"
+        )
         if vision_config is not None and image_token_id is not None:
             model_type = str(
                 data.get("model_type", vision_config.get("model_type", ""))  # pyright: ignore[reportAny]

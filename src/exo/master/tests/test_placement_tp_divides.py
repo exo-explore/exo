@@ -25,20 +25,25 @@ from exo.worker.engines.mlx.models.spec import PlacementRules
 _TB = 1024**4
 
 
-def _card() -> ModelCard:
+def _card(
+    model_type: str = "grouped",
+    hidden_size: int = 1536,
+    num_key_value_heads: int | None = None,
+) -> ModelCard:
     return ModelCard(
-        model_id=ModelId("test-org/grouped"),
-        model_type="grouped",
+        model_id=ModelId(f"test-org/{model_type}"),
+        model_type=model_type,
         storage_size=Memory.from_gb(30),
         n_layers=12,
-        hidden_size=1536,
+        hidden_size=hidden_size,
+        num_key_value_heads=num_key_value_heads,
         supports_tensor=True,
         tasks=[ModelTask.TextGeneration],
         backends=[Backend.MlxMetal],
     )
 
 
-def _place_tensor(nodes: int) -> int:
+def _place_tensor(nodes: int, card: ModelCard | None = None) -> int:
     ids = [NodeId() for _ in range(nodes)]
     topology = Topology()
     for node in ids:
@@ -55,7 +60,7 @@ def _place_tensor(nodes: int) -> int:
                 )
     placed = placement.place_instance(
         PlacementRequest(
-            model_card=_card(),
+            model_card=card if card is not None else _card(),
             sharding=Sharding.Tensor,
             instance_meta=InstanceMeta.MlxRing,
             min_nodes=nodes,
@@ -97,3 +102,30 @@ def test_the_rule_refuses_node_counts_that_do_not_divide(
     with pytest.raises(ValueError):
         _place_tensor(3)
     assert _place_tensor(2) == 2
+
+
+def test_hidden_size_must_divide_by_default(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(
+        placement, "placement_rules_for_model_type", _rules(PlacementRules())
+    )
+    with pytest.raises(ValueError):
+        _place_tensor(6, _card(hidden_size=7168))
+
+
+def test_a_strategy_that_keeps_hidden_whole_skips_the_hidden_size_check(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        placement,
+        "placement_rules_for_model_type",
+        _rules(PlacementRules(tensor_parallel_splits_hidden=False)),
+    )
+    assert _place_tensor(6, _card(hidden_size=7168)) == 6
+
+
+def test_kimi_k31_pro_runs_tensor_parallel_on_six_nodes_but_not_five() -> None:
+    kimi = _card(model_type="kimi_k31", hidden_size=7168, num_key_value_heads=96)
+    assert _place_tensor(6, kimi) == 6
+    assert _place_tensor(4, kimi) == 4
+    with pytest.raises(ValueError):
+        _place_tensor(5, kimi)
