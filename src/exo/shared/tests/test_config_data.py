@@ -68,6 +68,26 @@ def test_model_type_is_the_checkpoints_own() -> None:
     assert _parse(SUPER_VL).model_type == "nemotron_h_omni"
 
 
+def test_the_checkpoints_own_architecture_can_enable_tensor_parallelism() -> None:
+    # Abridged from it-academy/Kimi-K3.1-Pro-MLX: the language model under text_config
+    # has an architecture of its own that isn't on the tensor parallel list.
+    data = _parse(
+        {
+            "architectures": ["KimiK31ForConditionalGeneration"],
+            "model_type": "kimi_k31",
+            "text_config": {
+                "architectures": ["KimiLinearForCausalLM"],
+                "model_type": "kimi_linear",
+                "hidden_size": 7168,
+                "num_hidden_layers": 93,
+            },
+        }
+    )
+    assert data.architectures == ["KimiLinearForCausalLM"]
+    assert data.model_type == "kimi_k31"
+    assert data.supports_tensor
+
+
 def test_an_explicit_layer_count_wins() -> None:
     data = _parse({**ULTRA, "num_hidden_layers": 4})
     assert data.layer_count == 4

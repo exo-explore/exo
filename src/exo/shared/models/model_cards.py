@@ -309,7 +309,9 @@ class ConfigData(BaseModel):
     model_config = {"extra": "ignore"}  # Allow unknown fields
 
     architectures: list[str] | None = None
-    # The checkpoint's own model_type, not the language model's under text_config.
+    # The checkpoint's own architectures and model_type, not the language model's under
+    # text_config.
+    checkpoint_architectures: list[str] | None = None
     model_type: str | None = None
     hidden_size: Annotated[int, Field(ge=0)] | None = None
     num_key_value_heads: PositiveInt | None = None
@@ -319,10 +321,11 @@ class ConfigData(BaseModel):
 
     @property
     def supports_tensor(self) -> bool:
-        return (
-            self.architectures is not None
-            and len(self.architectures) == 1
-            and self.architectures[0] in tensor_parallel_architectures()
+        return any(
+            architectures is not None
+            and len(architectures) == 1
+            and architectures[0] in tensor_parallel_architectures()
+            for architectures in (self.architectures, self.checkpoint_architectures)
         )
 
     @model_validator(mode="before")
@@ -331,6 +334,7 @@ class ConfigData(BaseModel):
         # The language model's config: `text_config` in most multimodal checkpoints,
         # `llm_config` in NVIDIA's Nemotron-H Omni ones.
         text_config = data.get("text_config") or data.get("llm_config")
+        data["checkpoint_architectures"] = data.get("architectures")
         if text_config is not None:
             for field in [
                 "architectures",
