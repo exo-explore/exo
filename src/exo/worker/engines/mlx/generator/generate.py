@@ -49,7 +49,11 @@ from exo.worker.engines.mlx.constants import (
     MAX_TOKENS,
 )
 from exo.worker.engines.mlx.generator.remote_prefill import remote_prefill
-from exo.worker.engines.mlx.models.registry import keeps_think_tags, model_type_of
+from exo.worker.engines.mlx.models.registry import (
+    architecture_for_model,
+    keeps_think_tags,
+    model_type_of,
+)
 from exo.worker.engines.mlx.sharding.pipeline import (
     PipelineFirstLayer,
     PipelineLastLayer,
@@ -172,6 +176,7 @@ def pipeline_parallel_prefill(
     prompt_progress_callback: Callable[[int, int], None],
     distributed_prompt_progress_callback: Callable[[], None] | None,
     group: mx.distributed.Group,
+    chunk_limit: int | None = None,
 ) -> None:
     """Prefill the KV cache for pipeline parallel with overlapping stages.
 
@@ -194,6 +199,8 @@ def pipeline_parallel_prefill(
     side effects (given the same prefill step size)
     """
     prefill_step_size = prefill_step_size // min(4, group.size())
+    if chunk_limit is not None:
+        prefill_step_size = min(prefill_step_size, chunk_limit)
 
     quantize_cache_fn: Callable[..., None] = functools.partial(
         maybe_quantize_kv_cache,
@@ -306,6 +313,9 @@ def prefill(
     start_time = time.perf_counter()
     has_ssm = has_non_kv_caches(cache)
     snapshots: list[CacheSnapshot] = []
+    is_pipeline = _has_pipeline_communication_layer(model)
+    architecture = architecture_for_model(model) if is_pipeline else None
+    chunk_limit = architecture.pipeline_prefill_limit if architecture else None
 
     # TODO(evan): kill the callbacks/runner refactor
     def progress_callback(processed: int, total: int) -> None:
@@ -314,7 +324,9 @@ def prefill(
         logger.debug(
             f"Prefill progress: {processed}/{total} tokens ({tok_per_sec:.1f} tok/s)"
         )
-        if has_ssm:
+        # Both prefill paths report total-1 before the two rollback tokens,
+        # then total. Saving every small chunk can retain GBs of recurrent state.
+        if has_ssm and (chunk_limit is None or processed >= total - 1):
             snapshots.append(snapshot_ssm_states(cache))
 
         if on_prefill_progress is not None:
@@ -333,8 +345,6 @@ def prefill(
     mx_barrier(group)
     logger.info("Starting prefill")
 
-    is_pipeline = _has_pipeline_communication_layer(model)
-
     prefill_step_size = 4096
 
     try:
@@ -351,6 +361,7 @@ def prefill(
                 prompt_progress_callback=progress_callback,
                 distributed_prompt_progress_callback=distributed_prompt_progress_callback,
                 group=group,
+                chunk_limit=chunk_limit,
             )
         else:
             # Use max_tokens=1 because max_tokens=0 does not work.
@@ -362,7 +373,7 @@ def prefill(
                 max_tokens=1,
                 sampler=sampler,
                 prompt_cache=cache,
-                prefill_step_size=prefill_step_size,
+                prefill_step_size=chunk_limit or prefill_step_size,
                 kv_group_size=KV_GROUP_SIZE,
                 kv_bits=KV_BITS,
                 prompt_progress_callback=combined_progress_callback,

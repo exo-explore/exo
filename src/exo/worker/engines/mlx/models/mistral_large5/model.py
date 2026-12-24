@@ -10,7 +10,7 @@ Householder updates and regular MLX operations for sparse attention, routing
 and wide residuals. No custom kernels, oMLX dependency, MTP, vision or offload.
 The checkpoint's fully qualified names are retained for mixed quantization.
 Each layer consumes and returns the full residual tensor, so exo's pipeline
-can split at any layer and build caches from just the layers it retained.
+can split at a mixed-layer boundary and build caches from just its local layers.
 """
 
 import math
@@ -479,15 +479,17 @@ class DecoderLayer(nn.Module):
 
 
 class Decoder(nn.Module):
-    def __init__(self, args: TextArgs) -> None:
+    def __init__(self, args: TextArgs, indices: range) -> None:
         super().__init__()
-        self.embed_tokens: nn.Embedding | None = nn.Embedding(
-            args.vocab_size, args.hidden_size
+        self.embed_tokens: nn.Embedding | None = (
+            nn.Embedding(args.vocab_size, args.hidden_size)
+            if indices.start == 0
+            else None
         )
         self.hidden_size = args.hidden_size
         self.receive_dtype = mx.float32
         self.num_streams = args.num_residual_streams
-        self.layers = [DecoderLayer(args, i) for i in range(args.num_hidden_layers)]
+        self.layers = [DecoderLayer(args, i) for i in indices]
         self.norm = nn.RMSNorm(args.hidden_size, eps=args.rms_norm_eps)
         self.wide_residual_readout = Readout(args)
 
@@ -514,11 +516,13 @@ class Decoder(nn.Module):
 
 
 class LanguageModel(nn.Module):
-    def __init__(self, args: TextArgs) -> None:
+    def __init__(self, args: TextArgs, indices: range) -> None:
         super().__init__()
-        self.model = Decoder(args)
-        self.lm_head: nn.Linear | None = nn.Linear(
-            args.hidden_size, args.vocab_size, bias=False
+        self.model = Decoder(args, indices)
+        self.lm_head: nn.Linear | None = (
+            nn.Linear(args.hidden_size, args.vocab_size, bias=False)
+            if indices.stop == args.num_hidden_layers
+            else None
         )
         self.vocab_size = args.vocab_size
         self.pipeline_group: mx.distributed.Group | None = None
@@ -528,9 +532,15 @@ class LanguageModel(nn.Module):
         self, rank: int, size: int, group: mx.distributed.Group | None
     ) -> None:
         """Keep the untied embedding on the first stage and head on the last."""
+        if size < 1 or not 0 <= rank < size:
+            raise ValueError("Invalid pipeline rank")
+        if rank == 0 and self.model.embed_tokens is None:
+            raise ValueError("First stage is missing its embedding")
+        if rank == size - 1 and self.lm_head is None:
+            raise ValueError("Final stage is missing its output head")
         if size == 1:
             return
-        if rank != 0:
+        if rank != 0 and self.model.embed_tokens is not None:
             # Ask the lazy graph for the activation dtype. The packed embedding
             # weight itself is uint32 for a quantized checkpoint.
             self.model.receive_dtype = self.model.embed(
@@ -575,11 +585,13 @@ class LanguageModel(nn.Module):
 
 
 class Model(nn.Module):
-    def __init__(self, args: ModelArgs) -> None:
+    def __init__(self, args: ModelArgs, *, indices: range | None = None) -> None:
         super().__init__()
         self.args = args
         self.model_type = args.model_type
-        self.language_model = LanguageModel(args.text_config)
+        if indices is None:
+            indices = range(args.text_config.num_hidden_layers)
+        self.language_model = LanguageModel(args.text_config, indices)
 
     @property
     def layers(self) -> list[DecoderLayer]:

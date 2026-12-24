@@ -1,16 +1,25 @@
 """Small, deterministic tests. No downloads, networking or production weights."""
 
+import json
+from pathlib import Path
+from typing import cast
+
 import mlx.core as mx
 import mlx.nn as nn
 import pytest
-from mlx_lm.models.cache import ArraysCache, CacheList
+from mlx.utils import tree_flatten
+from mlx_lm.models.cache import ArraysCache, CacheList, KVCache
+from mlx_lm.tokenizer_utils import TokenizerWrapper
 
 from exo.shared.models.model_cards import ModelCard, ModelId, ModelTask
 from exo.shared.types.backends import Backend
 from exo.shared.types.memory import Memory
 from exo.shared.types.worker.shards import PipelineShardMetadata
 from exo.worker.engines.mlx.auto_parallel import pipeline_auto_parallel
+from exo.worker.engines.mlx.generator.generate import prefill
+from exo.worker.engines.mlx.models.mistral_large5.loading import load_stage
 from exo.worker.engines.mlx.models.mistral_large5.model import (
+    DecoderLayer,
     Model,
     ModelArgs,
     TextArgs,
@@ -19,8 +28,10 @@ from exo.worker.engines.mlx.models.mistral_large5.model import (
 from exo.worker.engines.mlx.models.registry import (
     architecture_for_model,
     get_model_classes,
+    pipeline_loader_for,
 )
 from exo.worker.engines.mlx.sharding.pipeline import set_pipeline_prefill
+from exo.worker.engines.mlx.types import Model as WorkerModel
 
 _ARGS = TextArgs(
     vocab_size=128,
@@ -146,8 +157,10 @@ def test_causal_prefill_matches_token_steps_across_sparse_threshold() -> None:
     assert mx.allclose(mx.concatenate(parts, axis=1), expected, atol=2e-4, rtol=2e-4)
 
 
-def _shard(rank: int, quantized: bool) -> Model:
-    model = _tiny(quantized)
+def _shard(rank: int, quantized: bool, path: Path | None = None) -> Model:
+    model = (
+        _tiny(quantized) if path is None else load_stage(path, rank * 2, rank * 2 + 2)
+    )
     card = ModelCard(
         model_id=ModelId("test/mistral-large5"),
         storage_size=Memory.from_mb(1),
@@ -165,7 +178,9 @@ def _shard(rank: int, quantized: bool) -> Model:
         end_layer=rank * 2 + 2,
         n_layers=4,
     )
-    loader = pipeline_auto_parallel(model, mx.distributed.init(), shard)
+    loader = pipeline_auto_parallel(
+        model, mx.distributed.init(), shard, layers_are_local=path is not None
+    )
     while True:
         try:
             assert next(loader).total == 2
@@ -175,24 +190,106 @@ def _shard(rank: int, quantized: bool) -> Model:
     return model
 
 
+def _checkpoint(path: Path, model: Model, quantized: bool) -> None:
+    config = model.args.model_dump()
+    if quantized:
+        affine = {"group_size": 64, "bits": 8, "mode": "affine"}
+        config["quantization"] = {
+            "group_size": 64,
+            "bits": 4,
+            "mode": "affine",
+            "language_model.model.embed_tokens": affine,
+            "language_model.lm_head": affine,
+            **{
+                f"language_model.model.layers.{i}.mlp.switch_mlp.w{j}": {
+                    "group_size": 32,
+                    "bits": 4,
+                    "mode": "mxfp4",
+                }
+                for i in (1, 2)
+                for j in (1, 2)
+            },
+        }
+    (path / "config.json").write_text(json.dumps(config))
+    model.save_weights(str(path / "model.safetensors"))  # pyright: ignore[reportUnknownMemberType]
+
+
+@pytest.mark.parametrize("rank", [0, 1])
+def test_stage_ownership_and_strict_loading(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, rank: int
+) -> None:
+    assert pipeline_loader_for("mistral_large5") is load_stage
+    assert pipeline_loader_for(None) is None
+    reference = _tiny(True)
+    _checkpoint(tmp_path, reference, True)
+    start = rank * 2
+    # The stage must not even open this other rank's layer-only file.
+    foreign = f"language_model.model.layers.{2 - start}."
+    weights = {
+        key: value
+        for key, value in tree_flatten(reference.parameters())
+        if isinstance(value, mx.array) and not key.startswith(foreign)
+    }
+    shard = tmp_path / "model.safetensors"
+    mx.save_safetensors(str(shard), weights)  # pyright: ignore[reportUnknownMemberType]
+    (tmp_path / "model-other.safetensors").write_bytes(b"unreadable")
+    mapping = dict.fromkeys(weights, shard.name)
+    mapping[foreign + "input_layernorm.weight"] = "model-other.safetensors"
+    (tmp_path / "model.safetensors.index.json").write_text(
+        json.dumps({"weight_map": mapping})
+    )
+    created: list[int] = []
+    init = DecoderLayer.__init__
+
+    def record(self: DecoderLayer, args: TextArgs, index: int) -> None:
+        created.append(index)
+        init(self, args, index)
+
+    monkeypatch.setattr(DecoderLayer, "__init__", record)
+    local = load_stage(tmp_path, start, start + 2)
+    assert created == [start, start + 1]
+    assert len(local.make_cache()) == 2
+    assert (local.language_model.model.embed_tokens is None) == (rank == 1)
+    assert (local.language_model.lm_head is None) == (rank == 0)
+    with pytest.raises(ValueError, match="missing"):
+        local.language_model.assign_endpoints(1 - rank, 2, None)
+    with pytest.raises(ValueError, match="Invalid pipeline rank"):
+        local.language_model.assign_endpoints(2, 2, None)
+    del local
+    del weights[f"language_model.model.layers.{start}.input_layernorm.weight"]
+    mx.save_safetensors(str(shard), weights)  # pyright: ignore[reportUnknownMemberType]
+    with pytest.raises(ValueError, match="Missing"):
+        load_stage(tmp_path, start, start + 2)
+    with pytest.raises(ValueError, match="Invalid pipeline range"):
+        load_stage(tmp_path, start, 5)
+    with pytest.raises(ValueError, match="full attention layer"):
+        load_stage(tmp_path, 0, 1)
+    with pytest.raises(ValueError, match="recurrent layer"):
+        load_stage(tmp_path, 1, 2)
+
+
 @pytest.mark.parametrize("quantized", [False, True])
+@pytest.mark.parametrize("local", [False, True])
 def test_pipeline_split_matches_whole_model(
-    monkeypatch: pytest.MonkeyPatch, quantized: bool
+    monkeypatch: pytest.MonkeyPatch, quantized: bool, local: bool, tmp_path: Path
 ) -> None:
     """Real EXO slicing, wrappers and caches. Only the wire is replaced."""
     reference = _tiny(quantized)
     cache = reference.make_cache()
     # pipeline_auto_parallel patches __call__ on the class for the worker lifetime.
     monkeypatch.setattr(Model, "__call__", Model.__call__)
-    first, last = _shard(0, quantized), _shard(1, quantized)
+    if local:
+        _checkpoint(tmp_path, reference, quantized)
+    path = tmp_path if local else None
+    first, last = _shard(0, quantized, path), _shard(1, quantized, path)
     assert first.language_model.model.embed_tokens is not None
     assert first.language_model.lm_head is None
     assert last.language_model.model.embed_tokens is None
     assert last.language_model.lm_head is not None
     left, right = first.make_cache(), last.make_cache()
-    for local in (left, right):
-        assert len(local) == 2
-        assert isinstance(local[0], ArraysCache) and isinstance(local[1], CacheList)
+    for entries in (left, right):
+        assert len(entries) == 2
+        assert isinstance(entries[0], ArraysCache) and isinstance(entries[1], CacheList)
 
     wire: list[mx.array] = []
 
@@ -219,6 +316,40 @@ def test_pipeline_split_matches_whole_model(
         actual = last(tokens, cache=right)
         assert not wire
         assert mx.allclose(actual, expected, atol=1e-5)
+
+
+def test_long_prefill_bounds_chunks_and_snapshot_memory(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(Model, "__call__", Model.__call__)
+    first = _shard(0, False)
+    chunks: list[int] = []
+
+    def send(
+        tensor: mx.array, destination: int, *, group: mx.distributed.Group
+    ) -> mx.array:
+        assert destination == 1
+        chunks.append(tensor.shape[1])
+        return tensor
+
+    monkeypatch.setattr(mx.distributed, "send", send)
+    # Exercise EXO's real pipeline prefill and two-token rollback. Neither the
+    # sampler nor the tokenizer is consulted on this path.
+    cache = first.make_cache()
+    _, _, snapshots = prefill(
+        cast(WorkerModel, cast(object, first)),
+        cast(TokenizerWrapper, object()),
+        lambda logits: mx.argmax(logits, axis=-1),
+        mx.zeros((4097,), dtype=mx.int32),
+        cache,
+        mx.distributed.init(),
+        None,
+        None,
+    )
+    assert chunks == [128] * 32 + [1, 1]
+    assert [snapshot.token_count for snapshot in snapshots] == [4096]
+    assert isinstance(cache[1], CacheList)
+    assert all(cast(KVCache, cache[1][i]).offset == 4096 for i in (0, 1))
 
 
 def test_ranks_share_only_next_token_logits_during_decode(

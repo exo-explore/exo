@@ -5,6 +5,8 @@ The master-side part of each family (placement rules, EOS ids) is in ``spec_regi
 which this registry follows family for family.
 """
 
+from collections.abc import Callable
+from pathlib import Path
 from typing import Any, cast
 
 import mlx.nn as nn
@@ -106,6 +108,13 @@ def architecture_for_model_class(model_class: type) -> Architecture | None:
 
 def architecture_for_model(model: nn.Module) -> Architecture | None:
     return architecture_for_model_class(type(model))
+
+
+def pipeline_loader_for(
+    model_type: str | None,
+) -> Callable[[Path, int, int], nn.Module] | None:
+    classes = _MODEL_CLASSES_BY_MODEL_TYPE.get(model_type or "")
+    return classes.load_pipeline_stage if classes is not None else None
 
 
 def get_model_classes(config: dict[str, Any]) -> tuple[type[nn.Module], type]:

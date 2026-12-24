@@ -84,6 +84,9 @@ class Architecture:
     # False for models whose cache can't be merged into, split from or filtered out of a
     # batch (mlx-lm's BatchGenerator needs that): their requests run one at a time.
     batched_generation: bool = True
+    # Bound per-stage workspace for memory-constrained hybrid decoders. Keep
+    # only the rollback snapshots, so smaller chunks don't cost more cache RAM.
+    pipeline_prefill_limit: int | None = None
     # The inner model's layer counter to set to the shard's layer count in pipeline
     # parallelism, for models that loop over it rather than over their layers.
     pipeline_layer_count: Literal["num_layers", "num_hidden_layers"] | None = None
@@ -108,6 +111,9 @@ class ModelClasses:
     model_type: str
     model_class: type[nn.Module]
     model_args_class: type
+    # Return a compact, lazy [start, end) stage with all local weights checked.
+    # The standard pipeline still evaluates each layer and wraps the boundaries.
+    load_pipeline_stage: Callable[[Path, int, int], nn.Module] | None = None
 
 
 @final

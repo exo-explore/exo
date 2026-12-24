@@ -1,4 +1,5 @@
 from exo.worker.engines.mlx.models.family import Architecture, ModelClasses, ModelFamily
+from exo.worker.engines.mlx.models.mistral_large5.loading import load_stage
 from exo.worker.engines.mlx.models.mistral_large5.model import Model, ModelArgs
 from exo.worker.engines.mlx.models.mistral_large5.sharding import fix_pipeline_shard
 from exo.worker.engines.mlx.models.mistral_large5.spec import SPEC
@@ -13,6 +14,7 @@ FAMILY = ModelFamily(
             model_class=Model,
             fix_pipeline_shard=fix_pipeline_shard,
             batched_generation=False,
+            pipeline_prefill_limit=128,
         ),
     ),
     model_classes=(
@@ -20,6 +22,7 @@ FAMILY = ModelFamily(
             model_type="mistral_large5",
             model_class=Model,
             model_args_class=ModelArgs,
+            load_pipeline_stage=load_stage,
         ),
     ),
 )

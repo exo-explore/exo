@@ -28,6 +28,8 @@ def pipeline_auto_parallel(
     model: nn.Module,
     group: mx.distributed.Group,
     model_shard_meta: PipelineShardMetadata,
+    *,
+    layers_are_local: bool = False,
 ) -> Generator[ModelLoadingResponse, None, nn.Module]:
     """
     Automatically parallelize a model across multiple devices.
@@ -50,7 +52,11 @@ def pipeline_auto_parallel(
     start_layer, end_layer = model_shard_meta.start_layer, model_shard_meta.end_layer
     device_rank, world_size = model_shard_meta.device_rank, model_shard_meta.world_size
 
-    layers = layers[start_layer:end_layer]
+    if layers_are_local:
+        if not layers or len(layers) != end_layer - start_layer:
+            raise ValueError("Stage loader returned the wrong layer count")
+    else:
+        layers = layers[start_layer:end_layer]
     total = len(layers)
     for i, layer in enumerate(layers):
         mx.eval(layer)  # type: ignore
