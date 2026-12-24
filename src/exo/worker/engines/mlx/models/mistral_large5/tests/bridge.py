@@ -5,7 +5,8 @@ Set PYTHONPATH=src/exo/worker/engines/mlx/models then run
 python -m mistral_large5.tests.bridge --rank 0 --hosts IP0 IP1 --port PORT --model PATH
 (use rank 1 on the other Mac). Use an isolated direct cable on a trusted network.
 This sends unencrypted activations. It starts no exo discovery or API service.
-The full exo worker test lives in test_model.py.
+Use --load-only to load and unload without opening any network connection.
+The EXO pipeline wrapper test lives in test_mistral_large5.py.
 """
 
 import argparse
@@ -21,11 +22,13 @@ from ipaddress import IPv4Address
 from pathlib import Path
 
 import mlx.core as mx
+import mlx.nn as nn
+from mlx.utils import tree_flatten
 from mlx_lm.tokenizer_utils import TokenizerWrapper
 from mlx_lm.tokenizer_utils import load as load_tokenizer
-from mlx_lm.utils import load_model
+from pydantic import BaseModel, ConfigDict
 
-from ..model import Cache, Model, ModelArgs
+from ..model import Cache, DecoderLayer, Model, ModelArgs
 
 _PROMPT = "Two Macs each run 20 different layers of one model. No layers overlap. How many layers run in total? Answer in one sentence and show the calculation."
 
@@ -35,6 +38,7 @@ class Options(argparse.Namespace):
     hosts: list[IPv4Address]
     port: int
     rank: int
+    load_only: bool
 
 
 def _check_memory(initial_swapouts: int | None = None, required: int = 0) -> int:
@@ -93,31 +97,107 @@ def _ring(options: Options) -> mx.distributed.Group:
     return group
 
 
-def _classes(config: dict[str, object]) -> tuple[type[Model], type[ModelArgs]]:
-    if config.get("model_type") != "mistral_large5":
-        raise ValueError("Expected a NemoChonk Nano checkpoint")
-    return Model, ModelArgs
+class _Layout(BaseModel):
+    model_config = ConfigDict(frozen=True, strict=True)
+    weight_map: dict[str, str]
+
+
+class _Quantization(BaseModel):
+    model_config = ConfigDict(frozen=True, strict=True)
+    quantization: dict[str, str | int | dict[str, str | int]]
+
+
+class _Reader:
+    """Read only the files for one layer. Keep global quantization paths."""
+
+    def __init__(self, path: Path) -> None:
+        self.path = path
+        raw = (path / "config.json").read_bytes()
+        self.args = ModelArgs.model_validate_json(raw)
+        self.quantization = _Quantization.model_validate_json(raw).quantization
+        self.index = _Layout.model_validate_json(
+            (path / "model.safetensors.index.json").read_bytes()
+        ).weight_map
+
+    def install(self, module: nn.Module, prefix: str = "") -> None:
+        selected: dict[str, list[str]] = {}
+        for name, shard in self.index.items():
+            if prefix:
+                if not name.startswith(prefix):
+                    continue
+            elif not name.startswith(
+                (
+                    "language_model.model.embed_tokens.",
+                    "language_model.model.norm.",
+                    "language_model.model.wide_residual_readout.",
+                    "language_model.lm_head.",
+                )
+            ):
+                continue
+            if not re.fullmatch(r"model[-\w]*\.safetensors", shard):
+                raise ValueError(f"Invalid checkpoint shard name {shard!r}")
+            selected.setdefault(shard, []).append(name)
+        weights: dict[str, mx.array] = {}
+        for shard, names in selected.items():
+            tensors = mx.load(str(self.path / shard))
+            if not isinstance(tensors, dict):
+                raise ValueError(f"Expected a tensor map in {shard}")
+            for name in names:
+                weights[name.removeprefix(prefix)] = tensors[name]
+            del tensors
+
+        def quantize(path: str, _: nn.Module) -> bool | dict[str, int | str]:
+            if f"{path}.scales" not in weights:
+                return False
+            override = self.quantization.get(prefix + path)
+            return override if isinstance(override, dict) else True
+
+        nn.quantize(
+            module,
+            group_size=int(str(self.quantization["group_size"])),
+            bits=int(str(self.quantization["bits"])),
+            mode=str(self.quantization["mode"]),
+            class_predicate=quantize,
+        )
+        module.load_weights(list(weights.items()), strict=True)
+        module.eval()
+
+
+def _materialize(module: nn.Module, swapouts: int) -> None:
+    # Stagger the large packed expert matrices instead of issuing both
+    # half-gigabyte reads in the same burst.
+    for _, value in tree_flatten(module.parameters()):
+        if not isinstance(value, mx.array):
+            raise TypeError("Expected an MLX parameter")
+        mx.eval(value)
+        if value.nbytes > 256 * 1024**2:
+            mx.clear_cache()
+            time.sleep(0.25)
+            _check_memory(swapouts)
+    gc.collect()
+    mx.clear_cache()
+    _check_memory(swapouts)
 
 
 def _load(options: Options, swapouts: int) -> Model:
-    loaded, _ = load_model(
-        options.model, lazy=True, strict=True, get_model_classes=_classes
-    )
-    if not isinstance(loaded, Model) or len(loaded.layers) != 40:
+    reader = _Reader(options.model)
+    if reader.args.text_config.num_hidden_layers != 40:
         raise ValueError("Expected a 40-layer model")
+    loaded = Model(reader.args)
     start = 20 * options.rank
     decoder = loaded.language_model.model
-    decoder.layers = decoder.layers[start : start + 20]
-    # Discard the other rank's lazy load graph before evaluating this rank.
+    # Release all initializers before any checkpoint tensors are read.
+    decoder.layers = list[DecoderLayer]()
     gc.collect()
     mx.clear_cache()
-    for i, layer in enumerate(loaded.layers, start):
+    reader.install(loaded)
+    _materialize(loaded, swapouts)
+    for i in range(start, start + 20):
         _check_memory(swapouts)
-        mx.eval(layer.parameters())
-        gc.collect()
-        mx.clear_cache()
-        time.sleep(0.15)
-        _check_memory(swapouts)
+        layer = DecoderLayer(reader.args.text_config, i)
+        reader.install(layer, f"language_model.model.layers.{i}.")
+        _materialize(layer, swapouts)
+        decoder.layers.append(layer)
         if (i + 1) % 5 == 0:
             print(
                 f"Through layer {i}, MLX active {mx.get_active_memory():,} bytes",
@@ -169,6 +249,7 @@ def main() -> None:
     parser.add_argument("--rank", type=int, choices=[0, 1], required=True)
     parser.add_argument("--hosts", type=IPv4Address, nargs=2, required=True)
     parser.add_argument("--port", type=int, required=True)
+    parser.add_argument("--load-only", action="store_true")
     options = parser.parse_args(namespace=Options())
     signal.alarm(360)
     os.environ["HF_HUB_OFFLINE"] = "1"
@@ -186,27 +267,38 @@ def main() -> None:
     tokens = tokenizer.encode(text, add_special_tokens=False)
     if not 0 < len(tokens) <= 128:
         raise ValueError("Unexpected prompt size")
-    print(f"Rank {options.rank}, {len(tokens)} prompt tokens, connecting", flush=True)
-    group = _ring(options)
+    print(
+        f"Rank {options.rank}, {len(tokens)} prompt tokens, loading before ring initialization",
+        flush=True,
+    )
     # Match exo's set_wired_limit_for_model. This is per-process MLX state.
     recommended = int(mx.device_info()["max_recommended_working_set_size"])
     print(f"Recommended working set {recommended:,} bytes", flush=True)
     previous = mx.set_wired_limit(recommended)
     try:
-        _generate(options, swapouts, group, tokens, tokenizer)
+        model = _load(options, swapouts)
+        print(
+            f"Rank {options.rank}, 20 layers loaded before ring initialization",
+            flush=True,
+        )
+        if options.load_only:
+            return
+        group = _ring(options)
+        _check_memory(swapouts)
+        _generate(model, options, swapouts, group, tokens, tokenizer)
     finally:
         mx.synchronize()
         mx.set_wired_limit(previous)
 
 
 def _generate(
+    model: Model,
     options: Options,
     swapouts: int,
     group: mx.distributed.Group,
     tokens: list[int],
     tokenizer: TokenizerWrapper,
 ) -> None:
-    model = _load(options, swapouts)
     cache = model.make_cache()
     generated: list[int] = []
     started = time.monotonic()
