@@ -22,13 +22,12 @@ from ipaddress import IPv4Address
 from pathlib import Path
 
 import mlx.core as mx
-import mlx.nn as nn
 from mlx.utils import tree_flatten
 from mlx_lm.tokenizer_utils import TokenizerWrapper
 from mlx_lm.tokenizer_utils import load as load_tokenizer
-from pydantic import BaseModel, ConfigDict
+from mlx_lm.utils import load_model
 
-from ..model import Cache, DecoderLayer, Model, ModelArgs
+from ..model import Cache, Model, ModelArgs
 
 _PROMPT = "Two Macs each run 20 different layers of one model. No layers overlap. How many layers run in total? Answer in one sentence and show the calculation."
 
@@ -97,119 +96,57 @@ def _ring(options: Options) -> mx.distributed.Group:
     return group
 
 
-class _Layout(BaseModel):
-    model_config = ConfigDict(frozen=True, strict=True)
-    weight_map: dict[str, str]
+def _classes(config: dict[str, object]) -> tuple[type[Model], type[ModelArgs]]:
+    if config.get("model_type") != "mistral_large5":
+        raise ValueError("Expected a NemoChonk Nano checkpoint")
+    return Model, ModelArgs
 
 
-class _Quantization(BaseModel):
-    model_config = ConfigDict(frozen=True, strict=True)
-    quantization: dict[str, str | int | dict[str, str | int]]
-
-
-class _Reader:
-    """Read only the files for one layer. Keep global quantization paths."""
-
-    def __init__(self, path: Path) -> None:
-        self.path = path
-        raw = (path / "config.json").read_bytes()
-        self.args = ModelArgs.model_validate_json(raw)
-        self.quantization = _Quantization.model_validate_json(raw).quantization
-        self.index = _Layout.model_validate_json(
-            (path / "model.safetensors.index.json").read_bytes()
-        ).weight_map
-
-    def install(self, module: nn.Module, prefix: str = "") -> None:
-        selected: dict[str, list[str]] = {}
-        for name, shard in self.index.items():
-            if prefix:
-                if not name.startswith(prefix):
-                    continue
-            elif not name.startswith(
-                (
-                    "language_model.model.embed_tokens.",
-                    "language_model.model.norm.",
-                    "language_model.model.wide_residual_readout.",
-                    "language_model.lm_head.",
-                )
-            ):
-                continue
-            if not re.fullmatch(r"model[-\w]*\.safetensors", shard):
-                raise ValueError(f"Invalid checkpoint shard name {shard!r}")
-            selected.setdefault(shard, []).append(name)
-        weights: dict[str, mx.array] = {}
-        for shard, names in selected.items():
-            tensors = mx.load(str(self.path / shard))
-            if not isinstance(tensors, dict):
-                raise ValueError(f"Expected a tensor map in {shard}")
-            for name in names:
-                weights[name.removeprefix(prefix)] = tensors[name]
-            del tensors
-
-        def quantize(path: str, _: nn.Module) -> bool | dict[str, int | str]:
-            if f"{path}.scales" not in weights:
-                return False
-            override = self.quantization.get(prefix + path)
-            return override if isinstance(override, dict) else True
-
-        nn.quantize(
-            module,
-            group_size=int(str(self.quantization["group_size"])),
-            bits=int(str(self.quantization["bits"])),
-            mode=str(self.quantization["mode"]),
-            class_predicate=quantize,
-        )
-        module.load_weights(list(weights.items()), strict=True)
-        module.eval()
-
-
-def _materialize(module: nn.Module, swapouts: int) -> None:
-    # Stagger the large packed expert matrices instead of issuing both
-    # half-gigabyte reads in the same burst.
-    for _, value in tree_flatten(module.parameters()):
+def _plan(path: Path, rank: int) -> tuple[Model, int]:
+    # Match the worker's lazy mlx-lm loader. The test also checks all shapes.
+    loaded, _ = load_model(path, lazy=True, strict=True, get_model_classes=_classes)
+    if not isinstance(loaded, Model) or len(loaded.layers) != 40:
+        raise ValueError("Expected a 40-layer model")
+    start = 20 * rank
+    decoder = loaded.language_model.model
+    decoder.layers = decoder.layers[start : start + 20]
+    gc.collect()
+    mx.clear_cache()
+    planned = 0
+    for _, value in tree_flatten(loaded.parameters()):
         if not isinstance(value, mx.array):
             raise TypeError("Expected an MLX parameter")
-        mx.eval(value)
-        if value.nbytes > 256 * 1024**2:
-            mx.clear_cache()
-            time.sleep(0.25)
-            _check_memory(swapouts)
-    gc.collect()
-    mx.clear_cache()
-    _check_memory(swapouts)
+        planned += value.nbytes
+    return loaded, planned
 
 
-def _load(options: Options, swapouts: int) -> Model:
-    reader = _Reader(options.model)
-    if reader.args.text_config.num_hidden_layers != 40:
-        raise ValueError("Expected a 40-layer model")
-    loaded = Model(reader.args)
-    start = 20 * options.rank
-    decoder = loaded.language_model.model
-    # Release all initializers before any checkpoint tensors are read.
-    decoder.layers = list[DecoderLayer]()
-    gc.collect()
-    mx.clear_cache()
-    reader.install(loaded)
-    _materialize(loaded, swapouts)
-    for i in range(start, start + 20):
+def _materialize(model: Model, swapouts: int) -> None:
+    # Evaluate only the assigned decoder layers. EXO materializes remaining
+    # parameters (including the replicated embedding and head) after slicing.
+    for i, layer in enumerate(model.layers, 1):
         _check_memory(swapouts)
-        layer = DecoderLayer(reader.args.text_config, i)
-        reader.install(layer, f"language_model.model.layers.{i}.")
-        _materialize(layer, swapouts)
-        decoder.layers.append(layer)
-        if (i + 1) % 5 == 0:
+        mx.eval(layer.parameters())
+        mx.clear_cache()
+        _check_memory(swapouts)
+        if i % 5 == 0:
             print(
-                f"Through layer {i}, MLX active {mx.get_active_memory():,} bytes",
+                f"Loaded {i}/20 layers, MLX active {mx.get_active_memory():,} bytes",
                 flush=True,
             )
-    mx.eval(loaded.parameters())
-    _check_memory(swapouts)
+    decoder = model.language_model.model
+    for edge in (
+        decoder.embed_tokens,
+        decoder.norm,
+        decoder.wide_residual_readout,
+        model.language_model.lm_head,
+    ):
+        mx.eval(edge.parameters())
+        mx.clear_cache()
+        _check_memory(swapouts)
     if not 27_000_000_000 < mx.get_active_memory() < 28_000_000_000:
         raise MemoryError(
             f"Unexpected oQ4e shard size {mx.get_active_memory():,} bytes"
         )
-    return loaded
 
 
 def _step(
@@ -267,25 +204,28 @@ def main() -> None:
     tokens = tokenizer.encode(text, add_special_tokens=False)
     if not 0 < len(tokens) <= 128:
         raise ValueError("Unexpected prompt size")
-    print(
-        f"Rank {options.rank}, {len(tokens)} prompt tokens, loading before ring initialization",
-        flush=True,
-    )
-    # Match exo's set_wired_limit_for_model. This is per-process MLX state.
+    print(f"Rank {options.rank}, {len(tokens)} prompt tokens", flush=True)
+    group = None if options.load_only else _ring(options)
+    _check_memory(swapouts)
+    model, planned = _plan(options.model, options.rank)
+    if not 27_000_000_000 < planned < 28_000_000_000:
+        raise MemoryError(f"Unexpected oQ4e shard size {planned:,} bytes")
+    # Cap MLX wiring to the local weights plus 600 MB of workspace. Stay
+    # within Apple's device recommendation and leave system settings alone.
     recommended = int(mx.device_info()["max_recommended_working_set_size"])
-    print(f"Recommended working set {recommended:,} bytes", flush=True)
-    previous = mx.set_wired_limit(recommended)
+    budget = planned + 600_000_000
+    if budget > recommended:
+        raise MemoryError("Shard and workspace exceed the recommended working set")
+    print(f"Planned {planned:,} bytes, MLX wiring {budget:,} bytes", flush=True)
+    previous = mx.set_wired_limit(budget)
     try:
-        model = _load(options, swapouts)
+        _materialize(model, swapouts)
         print(
-            f"Rank {options.rank}, 20 layers loaded before ring initialization",
+            f"Rank {options.rank}, 20 layers loaded, MLX active {mx.get_active_memory():,} bytes",
             flush=True,
         )
-        if options.load_only:
-            return
-        group = _ring(options)
-        _check_memory(swapouts)
-        _generate(model, options, swapouts, group, tokens, tokenizer)
+        if group is not None:
+            _generate(model, options, swapouts, group, tokens, tokenizer)
     finally:
         mx.synchronize()
         mx.set_wired_limit(previous)
