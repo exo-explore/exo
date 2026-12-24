@@ -1,9 +1,17 @@
 """Tests for parse_tool_calls generator, especially unclosed tool call handling."""
 
+import itertools
 import json
-from collections.abc import Generator
+from collections.abc import Generator, Iterable
 from typing import Any
 
+import pytest
+
+from exo.api.types import (
+    CompletionTokensDetails,
+    PromptTokensDetails,
+    Usage,
+)
 from exo.shared.types.worker.runner_response import GenerationResponse, ToolCallResponse
 from exo.worker.runner.llm_inference.model_output_parsers import parse_tool_calls
 from exo.worker.runner.llm_inference.tool_parsers import make_mlx_parser
@@ -280,3 +288,134 @@ class TestParseToolCalls:
 
         args = json.loads(results[0].tool_calls[0].arguments)  # pyright: ignore[reportAny]
         assert args == {"action": "output", "id": "0"}
+
+
+def _echo_parser(text: str, _tools: object = None) -> dict[str, Any]:
+    return {"name": text, "arguments": {}}
+
+
+_echo_tool_parser = make_mlx_parser("<tool_call>", "</tool_call>", _echo_parser)
+
+
+def _parse_echo(
+    responses: Generator[GenerationResponse | None],
+) -> list[GenerationResponse | ToolCallResponse | None]:
+    return list(parse_tool_calls(responses, _echo_tool_parser, tools=None))
+
+
+def _text(results: Iterable[GenerationResponse | ToolCallResponse | None]) -> str:
+    return "".join(r.text for r in results if isinstance(r, GenerationResponse))
+
+
+def _called(
+    results: Iterable[GenerationResponse | ToolCallResponse | None],
+) -> list[str]:
+    return [
+        call.name
+        for r in results
+        if isinstance(r, ToolCallResponse)
+        for call in r.tool_calls
+    ]
+
+
+class TestMarkersAcrossChunks:
+    """A chunk is whatever the detokenizer had ready, so a marker can share one with other
+    text or be spread over several."""
+
+    def test_text_before_the_marker_in_the_same_chunk(self):
+        results = _parse_echo(
+            _make_responses(["Let me check.<tool_call>", "get_weather", "</tool_call>"])
+        )
+
+        assert _text(results) == "Let me check."
+        assert _called(results) == ["get_weather"]
+
+    def test_every_way_to_cut_a_message_in_three(self):
+        message = "Sure. <tool_call>get_weather</tool_call>"
+        for first, second in itertools.combinations(range(1, len(message)), 2):
+            chunks = [message[:first], message[first:second], message[second:]]
+            results = _parse_echo(_make_responses(chunks))
+
+            assert _text(results) == "Sure. ", chunks
+            assert _called(results) == ["get_weather"], chunks
+
+    @pytest.mark.parametrize("chunk_size", [1, 2, 3, 7, 1000])
+    def test_calls_written_back_to_back(self, chunk_size: int):
+        message = "<tool_call>first</tool_call><tool_call>second</tool_call>"
+        batches = itertools.batched(message, chunk_size, strict=False)
+        chunks = ["".join(characters) for characters in batches]
+        results = _parse_echo(_make_responses(chunks))
+
+        assert _text(results) == ""
+        assert _called(results) == ["first", "second"]
+
+    def test_text_that_only_looks_like_a_marker_is_kept(self):
+        chunks = ["if a <", " b: <tool", "box> <", "tool_"]
+        results = _parse_echo(_make_responses(chunks))
+
+        assert [r.text for r in results if isinstance(r, GenerationResponse)] == chunks
+        assert [
+            r.finish_reason for r in results if isinstance(r, GenerationResponse)
+        ] == [None, None, None, "stop"]
+
+    def test_only_a_possible_marker_is_held_back(self):
+        """Text streams as it is written; None (no token yet) still gets through while a
+        chunk is held."""
+
+        def responses() -> Generator[GenerationResponse | None]:
+            for text in ["Hello", " <", " world"]:
+                yield GenerationResponse(text=text, token=0, usage=None)
+                yield None
+
+        results = _parse_echo(responses())
+
+        assert [
+            r.text if isinstance(r, GenerationResponse) else r for r in results
+        ] == [
+            "Hello",
+            None,
+            None,
+            " <",
+            " world",
+            None,
+        ]
+
+    def test_a_split_chunk_finishes_once(self):
+        """The finish reason and usage of a chunk that is cut in two go with its end."""
+        usage = Usage(
+            prompt_tokens=1,
+            completion_tokens=2,
+            total_tokens=3,
+            prompt_tokens_details=PromptTokensDetails(),
+            completion_tokens_details=CompletionTokensDetails(),
+        )
+        only = GenerationResponse(
+            text="Sure.<tool_call>get_weather</tool_call>",
+            token=0,
+            finish_reason="stop",
+            usage=usage,
+        )
+        text, call = _parse_echo(response for response in [only])
+
+        assert isinstance(text, GenerationResponse)
+        assert (text.text, text.finish_reason, text.usage) == ("Sure.", None, None)
+        assert isinstance(call, ToolCallResponse)
+        assert call.usage == usage
+
+    def test_minicpm5_markers_are_ordinary_text(self):
+        """MiniCPM5 has no tokens for its markers, so they never came as one chunk and its
+        calls were always returned as text."""
+        from mlx_lm.tool_parsers import minicpm5
+
+        parser = make_mlx_parser(
+            minicpm5.tool_call_start, minicpm5.tool_call_end, minicpm5.parse_tool_call
+        )
+        chunks = ["<", "function", " name", '="', "get", "_weather", '">']
+        chunks += ["<", "param", " name", '="', "city", '">', "Paris", "</", "param"]
+        chunks += ["></", "function", ">"]
+        results = list(parse_tool_calls(_make_responses(chunks), parser, tools=None))
+
+        assert len(results) == 1
+        assert isinstance(results[0], ToolCallResponse)
+        assert results[0].tool_calls[0].name == "get_weather"
+        assert json.loads(results[0].tool_calls[0].arguments) == {"city": "Paris"}

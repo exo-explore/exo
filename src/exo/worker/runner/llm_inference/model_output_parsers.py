@@ -212,6 +212,78 @@ def parse_thinking_models(
         yield response.model_copy(update={"is_thinking": is_thinking})
 
 
+def _split_text(
+    chunks: list[GenerationResponse], length: int
+) -> tuple[list[GenerationResponse], list[GenerationResponse]]:
+    """The chunks holding the first ``length`` characters, and the chunks after them. When a
+    chunk is cut in two, how generation ended stays with its second part."""
+    for index, chunk in enumerate(chunks):
+        if length == 0:
+            return chunks[:index], chunks[index:]
+        if length < len(chunk.text):
+            first = chunk.model_copy(
+                update={
+                    "text": chunk.text[:length],
+                    "finish_reason": None,
+                    "usage": None,
+                    "stats": None,
+                }
+            )
+            second = chunk.model_copy(update={"text": chunk.text[length:]})
+            return [*chunks[:index], first], [second, *chunks[index + 1 :]]
+        length -= len(chunk.text)
+    return chunks, []
+
+
+def _possible_marker_length(text: str, marker: str) -> int:
+    """How many characters at the end of the text could be the start of the marker."""
+    for length in range(min(len(text), len(marker) - 1), 0, -1):
+        if marker.startswith(text[-length:]):
+            return length
+    return 0
+
+
+def isolate_markers(
+    responses: Generator[GenerationResponse | None],
+    start_marker: str,
+    end_marker: str,
+) -> Generator[GenerationResponse | None]:
+    """Give every tool-call marker a chunk of its own.
+
+    A chunk is whatever text the detokenizer had ready, not a token: a marker can share one
+    with the text around it, and a marker the tokenizer has no token for (MiniCPM5's
+    ``<function name=``) is spread over several. Only chunks that could be the start of a
+    marker are held back, so other text streams as it is written.
+    """
+    marker, other_marker = start_marker, end_marker
+    held: list[GenerationResponse] = []
+
+    for response in responses:
+        if response is None:
+            yield None
+            continue
+
+        held.append(response)
+        text = "".join(chunk.text for chunk in held)
+        while (marker_index := text.find(marker)) >= 0:
+            before, rest = _split_text(held, marker_index)
+            marker_chunks, held = _split_text(rest, len(marker))
+            yield from before
+            yield marker_chunks[-1].model_copy(update={"text": marker})
+            text = text[marker_index + len(marker) :]
+            marker, other_marker = other_marker, marker
+
+        if response.finish_reason is not None or response.stats is not None:
+            settled_length = len(text)
+        else:
+            settled_length = len(text) - _possible_marker_length(text, marker)
+        while held and len(held[0].text) <= settled_length:
+            settled_length -= len(held[0].text)
+            yield held.pop(0)
+
+    yield from held
+
+
 def parse_tool_calls(
     responses: Generator[GenerationResponse | None],
     tool_parser: ToolParser,
@@ -221,7 +293,9 @@ def parse_tool_calls(
     tool_call_text_parts: list[str] = []
     accumulated_tool_calls: list[ToolCallItem] = []
 
-    for response in responses:
+    for response in isolate_markers(
+        responses, tool_parser.start_parsing, tool_parser.end_parsing
+    ):
         if response is None:
             yield None
             continue
