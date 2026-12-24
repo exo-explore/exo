@@ -9,6 +9,12 @@ Use --load-only to load and unload without opening any network connection.
 Use --long on both ranks for fresh-cache retrieval at 8192, 16384, 32768 and
 65536 formatted input tokens. The default is a short arithmetic smoke test.
 The EXO pipeline wrapper test lives in test_mistral_large5.py.
+
+The default strict guard stops on any new host swapout. On both Macs,
+--memory-guard process keeps loading strict, then permits up to 16 MiB of
+system swapouts in at most two sampling intervals across all prompts. It
+requires normal pressure, at least 2 GB estimated inference headroom and
+no new task swap-ins. It cannot establish which task owned swapped pages.
 """
 
 import argparse
@@ -34,6 +40,7 @@ from mlx_lm.tokenizer_utils import load as load_tokenizer
 
 from ..loading import materialize_endpoints, plan_stage
 from ..model import Cache, Model
+from .memory_guard import MemoryGuard
 
 _PROMPT = "Two Macs each run 20 different layers of one model. No layers overlap. How many layers run in total? Answer in one sentence and show the calculation."
 _CHUNK_SIZE = 128
@@ -59,6 +66,7 @@ class Options(argparse.Namespace):
     rank: int
     load_only: bool
     long: bool
+    memory_guard: str
 
 
 def _digest(tokens: list[int]) -> bytes:
@@ -95,36 +103,6 @@ def _prompts(tokenizer: TokenizerWrapper, *, long: bool) -> list[list[int]]:
             raise ValueError(f"Retrieval prompt mismatch at {length} tokens")
         prompts.append(tokens)
     return prompts
-
-
-def _check_memory(initial_swapouts: int | None = None, required: int = 0) -> int:
-    raw = subprocess.check_output(["/usr/bin/vm_stat"], text=True)
-    page = re.search(r"page size of (\d+) bytes", raw)
-    if not page:
-        raise RuntimeError("Unknown vm_stat output")
-    stats = {
-        entry[1]: int(entry[2])
-        for entry in re.finditer(r"^([^:\n]+):\s+(\d+)\.", raw, re.MULTILINE)
-    }
-    available = int(page[1]) * sum(
-        stats[name] for name in ("Pages free", "File-backed pages", "Pages purgeable")
-    )
-    pressure = int(
-        subprocess.check_output(
-            ["/usr/sbin/sysctl", "-n", "kern.memorystatus_vm_pressure_level"], text=True
-        )
-    )
-    swapouts = stats["Swapouts"]
-    if (
-        pressure != 1
-        or available < required
-        or (initial_swapouts is not None and initial_swapouts != swapouts)
-    ):
-        raise MemoryError(
-            f"Stopped at {available:,} available bytes, pressure {pressure}, "
-            f"swapouts {initial_swapouts} -> {swapouts}"
-        )
-    return swapouts
 
 
 def _ring(options: Options) -> mx.distributed.Group:
@@ -170,15 +148,15 @@ def _plan(
     return loaded, planned
 
 
-def _materialize(model: Model, swapouts: int) -> None:
-    _check_memory(swapouts)
+def _materialize(model: Model, guard: MemoryGuard) -> None:
+    guard.check()
     materialize_endpoints(model)
-    _check_memory(swapouts)
+    guard.check()
     for i, layer in enumerate(model.layers, 1):
-        _check_memory(swapouts)
+        guard.check()
         mx.eval(layer.parameters())
         mx.clear_cache()
-        _check_memory(swapouts)
+        guard.check()
         if i % 5 == 0:
             print(
                 f"Loaded {i}/20 layers, MLX active {mx.get_active_memory():,} bytes",
@@ -246,6 +224,9 @@ def main() -> None:
     parser.add_argument("--rank", type=int, choices=[0, 1], required=True)
     parser.add_argument("--hosts", type=IPv4Address, nargs=2, required=True)
     parser.add_argument("--port", type=int, required=True)
+    parser.add_argument(
+        "--memory-guard", choices=("strict", "process"), default="strict"
+    )
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--load-only", action="store_true")
     mode.add_argument("--long", action="store_true")
@@ -253,13 +234,16 @@ def main() -> None:
     signal.alarm(360)
     os.environ["HF_HUB_OFFLINE"] = "1"
     mx.set_cache_limit(64 * 1024 * 1024)
-    swapouts = _check_memory(required=28_500_000_000)
+    guard = MemoryGuard(options.memory_guard)
     tokenizer = load_tokenizer(
         options.model, {"trust_remote_code": False, "local_files_only": True}
     )
     prompts = _prompts(tokenizer, long=options.long)
     group = None if options.load_only else _ring(options)
-    _check_memory(swapouts)
+    if group is not None:
+        policy = f"guard-v1:{guard.mode}:long={options.long}".encode()
+        _agree(group, hashlib.sha256(policy).digest(), "test mode or memory guard")
+    guard.check()
     model, planned = _plan(options.model, options.rank, group)
     if not 26_400_000_000 < planned < 26_900_000_000:
         raise MemoryError(f"Unexpected oQ4e shard size {planned:,} bytes")
@@ -272,17 +256,30 @@ def main() -> None:
     print(f"Planned {planned:,} bytes, MLX wiring {budget:,} bytes", flush=True)
     previous = mx.set_wired_limit(budget)
     try:
-        _materialize(model, swapouts)
+        _materialize(model, guard)
+        mx.synchronize()
+        guard.check()
         print(
             f"Rank {options.rank}, 20 layers loaded, MLX active {mx.get_active_memory():,} bytes",
             flush=True,
         )
         if group is not None:
+            _agree(group, b"loaded", "loading")
+            guard.begin_inference()
             if options.long:
                 signal.alarm(1800)
             for tokens in prompts:
-                _generate(model, options, swapouts, group, tokens, tokenizer)
-            print("PASS 20/20, both ranks agreed, no new swapouts", flush=True)
+                _generate(model, options, guard, group, tokens, tokenizer)
+            mx.synchronize()
+            guard.check()
+            _agree(group, b"checked", "final guard")
+            print("Memory " + json.dumps(guard.metrics()), flush=True)
+            result = (
+                "no new swapouts"
+                if guard.mode == "strict"
+                else "process memory guard passed"
+            )
+            print(f"PASS 20/20, both ranks agreed, {result}", flush=True)
     finally:
         try:
             mx.synchronize()
@@ -294,7 +291,7 @@ def main() -> None:
 def _generate(
     model: Model,
     options: Options,
-    swapouts: int,
+    guard: MemoryGuard,
     group: mx.distributed.Group,
     tokens: list[int],
     tokenizer: TokenizerWrapper,
@@ -304,21 +301,21 @@ def _generate(
     mx.clear_cache()
     mx.reset_peak_memory()
     input_hash = _digest(tokens)
-    _check_memory(swapouts)
+    guard.check()
     _agree(group, input_hash, "prompt")
     started = time.monotonic()
     position = 0
     while len(tokens) - position > _CHUNK_SIZE:
         _forward(model, cache, tokens[position : position + _CHUNK_SIZE], group)
         position += _CHUNK_SIZE
-        _check_memory(swapouts)
+        guard.check()
         if position % 4096 == 0:
             print(f"Prefill {position}/{len(tokens)}", flush=True)
     generated = [_step(model, cache, tokens[position:], group)]
     first = time.monotonic()
     while generated[-1] != 2 and len(generated) < 128:
         if len(generated) % 16 == 0:
-            _check_memory(swapouts)
+            guard.check()
         generated.append(_step(model, cache, generated[-1:], group))
     elapsed = time.monotonic() - first
     peak = mx.get_peak_memory()
@@ -340,7 +337,7 @@ def _generate(
     ]
     aligned = bool(offsets) and set(offsets) == {len(tokens) + len(generated) - 1}
     output_hash = _digest(generated)
-    after = _check_memory(swapouts)
+    guard.check()
     print(
         json.dumps(
             {
@@ -357,7 +354,7 @@ def _generate(
                 "decode_s": elapsed,
                 "decode_tps": (len(generated) - 1) / elapsed if elapsed else None,
                 "peak_bytes": peak,
-                "swapouts": after - swapouts,
+                **guard.metrics(),
             }
         ),
         flush=True,
