@@ -16,6 +16,19 @@ from exo.shared.types.worker.shards import (
     ShardMetadata,
     TensorShardMetadata,
 )
+from exo.worker.engines.mlx.models.spec_registry import placement_rules_for_model_type
+
+
+def balanced_stage_bytes(card: ModelCard, world_size: int) -> int | None:
+    plan = placement_rules_for_model_type(card.model_type).balanced_pipeline
+    if (
+        plan is None
+        or card.model_id != plan.model_id
+        or world_size != plan.stages
+        or card.n_layers != plan.stages * plan.layers_per_stage
+    ):
+        return None
+    return max(plan.stage_bytes, -(-card.resident_size.in_bytes // world_size))
 
 
 def filter_cycles_by_memory(
@@ -99,6 +112,12 @@ def _allocate_and_validate_layers(
     total_memory: Memory,
     model_card: ModelCard,
 ) -> list[int]:
+    budget = balanced_stage_bytes(model_card, len(node_ids))
+    if budget is not None:
+        if any(node_memory[node].ram_available.in_bytes < budget for node in node_ids):
+            raise ValueError(f"Each pipeline stage requires at least {budget:,} bytes")
+        return [model_card.n_layers // len(node_ids)] * len(node_ids)
+
     layer_allocations = allocate_layers_proportionally(
         total_layers=model_card.n_layers,
         memory_fractions=[

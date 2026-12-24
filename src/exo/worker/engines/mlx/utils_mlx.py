@@ -31,6 +31,7 @@ from exo.worker.engines.mlx.constants import TRUST_REMOTE_CODE
 from exo.worker.engines.mlx.models.registry import (
     architecture_for_model,
     get_model_classes,
+    pipeline_loader_for,
     prompt_encoder_for,
     reasoning_effort_hook_for,
     template_kwargs_for,
@@ -307,7 +308,24 @@ def shard_and_load(
 ) -> Generator[ModelLoadingResponse, None, tuple[nn.Module, TokenizerWrapper]]:
     model_path = build_model_path(shard_metadata.model_card.model_id)
 
-    model = load_model_checked(model_path)
+    load_stage = (
+        pipeline_loader_for(shard_metadata.model_card.model_type)
+        if isinstance(shard_metadata, PipelineShardMetadata)
+        else None
+    )
+    if load_stage is None:
+        model = load_model_checked(model_path)
+    else:
+        if (
+            shard_metadata.n_layers != shard_metadata.model_card.n_layers
+            or shard_metadata.is_first_layer != (shard_metadata.device_rank == 0)
+            or shard_metadata.is_last_layer
+            != (shard_metadata.device_rank == shard_metadata.world_size - 1)
+        ):
+            raise ValueError("Pipeline endpoints disagree with layer assignment")
+        model = load_stage(
+            model_path, shard_metadata.start_layer, shard_metadata.end_layer
+        )
     logger.debug(model)
     if hasattr(model, "model") and isinstance(model.model, DeepseekV3Model):  # type: ignore
         pass
@@ -338,7 +356,9 @@ def shard_and_load(
             model = yield from tensor_auto_parallel(model, group)
         case PipelineShardMetadata():
             logger.info(f"loading model from {model_path} with pipeline parallelism")
-            model = yield from pipeline_auto_parallel(model, group, shard_metadata)
+            model = yield from pipeline_auto_parallel(
+                model, group, shard_metadata, layers_are_local=load_stage is not None
+            )
             mx.eval(model.parameters())
         case CfgShardMetadata():
             raise ValueError(

@@ -5,6 +5,8 @@ The master-side part of each family (placement rules, EOS ids) is in ``spec_regi
 which this registry follows family for family.
 """
 
+from collections.abc import Callable
+from pathlib import Path
 from typing import Any, cast
 
 import mlx.nn as nn
@@ -37,6 +39,7 @@ from exo.worker.engines.mlx.models.kimi.family import FAMILY as KIMI
 from exo.worker.engines.mlx.models.laguna.family import FAMILY as LAGUNA
 from exo.worker.engines.mlx.models.llama.family import FAMILY as LLAMA
 from exo.worker.engines.mlx.models.minimax.family import FAMILY as MINIMAX
+from exo.worker.engines.mlx.models.mistral_large5.family import FAMILY as MISTRAL_LARGE5
 from exo.worker.engines.mlx.models.muse_spark.family import FAMILY as MUSE_SPARK
 from exo.worker.engines.mlx.models.nemotron_h.family import FAMILY as NEMOTRON_H
 from exo.worker.engines.mlx.models.qwen3.family import FAMILY as QWEN3
@@ -63,6 +66,7 @@ FAMILIES: tuple[ModelFamily, ...] = (
     INKLING,
     HY_V3,
     MUSE_SPARK,
+    MISTRAL_LARGE5,
 )
 assert tuple(family.spec for family in FAMILIES) == FAMILY_SPECS
 
@@ -104,6 +108,13 @@ def architecture_for_model_class(model_class: type) -> Architecture | None:
 
 def architecture_for_model(model: nn.Module) -> Architecture | None:
     return architecture_for_model_class(type(model))
+
+
+def pipeline_loader_for(
+    model_type: str | None,
+) -> Callable[[Path, int, int], nn.Module] | None:
+    classes = _MODEL_CLASSES_BY_MODEL_TYPE.get(model_type or "")
+    return classes.load_pipeline_stage if classes is not None else None
 
 
 def get_model_classes(config: dict[str, Any]) -> tuple[type[nn.Module], type]:
