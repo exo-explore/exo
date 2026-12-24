@@ -185,6 +185,10 @@ def test_pipeline_split_matches_whole_model(
     # pipeline_auto_parallel patches __call__ on the class for the worker lifetime.
     monkeypatch.setattr(Model, "__call__", Model.__call__)
     first, last = _shard(0, quantized), _shard(1, quantized)
+    assert first.language_model.model.embed_tokens is not None
+    assert first.language_model.lm_head is None
+    assert last.language_model.model.embed_tokens is None
+    assert last.language_model.lm_head is not None
     left, right = first.make_cache(), last.make_cache()
     for local in (left, right):
         assert len(local) == 2
@@ -215,3 +219,29 @@ def test_pipeline_split_matches_whole_model(
         actual = last(tokens, cache=right)
         assert not wire
         assert mx.allclose(actual, expected, atol=1e-5)
+
+
+def test_ranks_share_only_next_token_logits_during_decode(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    group = mx.distributed.init()
+    first, last = _tiny(True).language_model, _tiny(True).language_model
+    h = mx.random.normal((1, 3, 64))
+    expected = last.project(h, prefill=False)[:, -1:]
+    first.assign_endpoints(0, 2, group)
+    last.assign_endpoints(1, 2, group)
+    requests: list[mx.array] = []
+
+    def reduce(tensor: mx.array, *, group: mx.distributed.Group) -> mx.array:
+        requests.append(tensor)
+        return requests[0]
+
+    monkeypatch.setattr(mx.distributed, "all_sum", reduce)
+    last.project(h, prefill=True)
+    first.project(h, prefill=True)
+    assert not requests
+    assert mx.allclose(last.project(h, prefill=False), expected)
+    assert mx.allclose(first.project(h, prefill=False), expected)
+    assert len(requests) == 2
+    assert requests[0].shape == requests[1].shape == (1, 1, 128)
+    assert mx.array_equal(requests[1], mx.zeros_like(expected))

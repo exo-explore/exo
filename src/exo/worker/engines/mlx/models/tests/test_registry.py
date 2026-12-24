@@ -77,6 +77,9 @@ from exo.worker.engines.mlx.models.laguna.sharding import (
 )
 from exo.worker.engines.mlx.models.llama.parser import parse_llama3
 from exo.worker.engines.mlx.models.minimax.parser import parse_minimax_m3
+from exo.worker.engines.mlx.models.mistral_large5.sharding import (
+    fix_pipeline_shard as mistral_large5_fixup,
+)
 from exo.worker.engines.mlx.models.muse_spark.parser import parse_muse_spark
 from exo.worker.engines.mlx.models.nemotron_h.sharding import (
     fix_pipeline_shard as nemotron_h_fixup,
@@ -404,6 +407,9 @@ def test_pipeline_fixups_cover_every_model_type_they_applied_to(
         for inner_class, fixup in _FIXUP_FOR_INNER_CLASS
         if any(issubclass(cls, inner_class) for cls in reachable)
     }
+    if model_type == "mistral_large5":
+        # New in EXO: retain the untied embedding and output head on their owner only.
+        expected.add(mistral_large5_fixup)
     architecture = registry.architecture_for_model_class(
         _MLX_LM_MODEL_CLASSES[model_type]
     )

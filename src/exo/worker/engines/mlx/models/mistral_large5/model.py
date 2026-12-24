@@ -481,11 +481,21 @@ class DecoderLayer(nn.Module):
 class Decoder(nn.Module):
     def __init__(self, args: TextArgs) -> None:
         super().__init__()
-        self.embed_tokens = nn.Embedding(args.vocab_size, args.hidden_size)
+        self.embed_tokens: nn.Embedding | None = nn.Embedding(
+            args.vocab_size, args.hidden_size
+        )
+        self.hidden_size = args.hidden_size
+        self.receive_dtype = mx.float32
         self.num_streams = args.num_residual_streams
         self.layers = [DecoderLayer(args, i) for i in range(args.num_hidden_layers)]
         self.norm = nn.RMSNorm(args.hidden_size, eps=args.rms_norm_eps)
         self.wide_residual_readout = Readout(args)
+
+    def embed(self, inputs: mx.array) -> mx.array:
+        if self.embed_tokens is None:
+            # PipelineFirstLayer only needs a shape and dtype for recv_like.
+            return mx.zeros((*inputs.shape, self.hidden_size), dtype=self.receive_dtype)
+        return self.embed_tokens(inputs)
 
     def __call__(
         self,
@@ -493,7 +503,7 @@ class Decoder(nn.Module):
         cache: Sequence[Cache | None] | None = None,
         input_embeddings: mx.array | None = None,
     ) -> mx.array:
-        h = self.embed_tokens(inputs) if input_embeddings is None else input_embeddings
+        h = self.embed(inputs) if input_embeddings is None else input_embeddings
         streams = mx.broadcast_to(
             h[:, :, None, :], (*h.shape[:2], self.num_streams, h.shape[-1])
         )
@@ -507,8 +517,51 @@ class LanguageModel(nn.Module):
     def __init__(self, args: TextArgs) -> None:
         super().__init__()
         self.model = Decoder(args)
-        self.lm_head = nn.Linear(args.hidden_size, args.vocab_size, bias=False)
+        self.lm_head: nn.Linear | None = nn.Linear(
+            args.hidden_size, args.vocab_size, bias=False
+        )
+        self.vocab_size = args.vocab_size
+        self.pipeline_group: mx.distributed.Group | None = None
         self.unemb_logits_in_fp32 = args.unemb_logits_in_fp32
+
+    def assign_endpoints(
+        self, rank: int, size: int, group: mx.distributed.Group | None
+    ) -> None:
+        """Keep the untied embedding on the first stage and head on the last."""
+        if size == 1:
+            return
+        if rank != 0:
+            # Ask the lazy graph for the activation dtype. The packed embedding
+            # weight itself is uint32 for a quantized checkpoint.
+            self.model.receive_dtype = self.model.embed(
+                mx.zeros((1, 1), dtype=mx.int32)
+            ).dtype
+            self.model.embed_tokens = None
+        if rank != size - 1:
+            self.lm_head = None
+        self.pipeline_group = group
+
+    def project(self, h: mx.array, *, prefill: bool) -> mx.array:
+        group = self.pipeline_group
+        if group is not None and not prefill:
+            h = h[:, -1:]
+        if self.lm_head is None:
+            logits = mx.zeros((h.shape[0], 1, self.vocab_size), dtype=mx.float32)
+        else:
+            logits = self.lm_head(
+                h.astype(mx.float32) if self.unemb_logits_in_fp32 else h
+            )
+        if group is None or prefill:
+            # EXO discards prefill logits. A collective here would deadlock
+            # staggered prompt chunks because their stages run out of phase.
+            return logits
+        # Every rank samples locally. The last rank contributes the next-token
+        # logits and all other ranks contribute zeros, preserving the sampler.
+        logits = logits.astype(mx.float32)
+        mx.eval(logits)
+        shared = mx.distributed.all_sum(logits, group=group)
+        mx.eval(shared)
+        return shared
 
     def __call__(
         self,
@@ -517,7 +570,8 @@ class LanguageModel(nn.Module):
         input_embeddings: mx.array | None = None,
     ) -> mx.array:
         h = self.model(inputs, cache, input_embeddings)
-        return self.lm_head(h.astype(mx.float32) if self.unemb_logits_in_fp32 else h)
+        prefill = bool(getattr(self.model.layers[-1], "is_prefill", False))
+        return self.project(h, prefill=prefill)
 
 
 class Model(nn.Module):

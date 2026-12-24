@@ -102,7 +102,9 @@ def _classes(config: dict[str, object]) -> tuple[type[Model], type[ModelArgs]]:
     return Model, ModelArgs
 
 
-def _plan(path: Path, rank: int) -> tuple[Model, int]:
+def _plan(
+    path: Path, rank: int, group: mx.distributed.Group | None
+) -> tuple[Model, int]:
     # Match the worker's lazy mlx-lm loader. The test also checks all shapes.
     loaded, _ = load_model(path, lazy=True, strict=True, get_model_classes=_classes)
     if not isinstance(loaded, Model) or len(loaded.layers) != 40:
@@ -110,6 +112,7 @@ def _plan(path: Path, rank: int) -> tuple[Model, int]:
     start = 20 * rank
     decoder = loaded.language_model.model
     decoder.layers = decoder.layers[start : start + 20]
+    loaded.language_model.assign_endpoints(rank, 2, group)
     gc.collect()
     mx.clear_cache()
     planned = 0
@@ -121,8 +124,18 @@ def _plan(path: Path, rank: int) -> tuple[Model, int]:
 
 
 def _materialize(model: Model, swapouts: int) -> None:
-    # Evaluate only the assigned decoder layers. EXO materializes remaining
-    # parameters (including the replicated embedding and head) after slicing.
+    # Evaluate the stage's endpoint first, without a second embedding or head.
+    decoder = model.language_model.model
+    for edge in (
+        decoder.embed_tokens,
+        decoder.norm,
+        decoder.wide_residual_readout,
+        model.language_model.lm_head,
+    ):
+        if edge is not None:
+            mx.eval(edge.parameters())
+            mx.clear_cache()
+            _check_memory(swapouts)
     for i, layer in enumerate(model.layers, 1):
         _check_memory(swapouts)
         mx.eval(layer.parameters())
@@ -133,17 +146,7 @@ def _materialize(model: Model, swapouts: int) -> None:
                 f"Loaded {i}/20 layers, MLX active {mx.get_active_memory():,} bytes",
                 flush=True,
             )
-    decoder = model.language_model.model
-    for edge in (
-        decoder.embed_tokens,
-        decoder.norm,
-        decoder.wide_residual_readout,
-        model.language_model.lm_head,
-    ):
-        mx.eval(edge.parameters())
-        mx.clear_cache()
-        _check_memory(swapouts)
-    if not 27_000_000_000 < mx.get_active_memory() < 28_000_000_000:
+    if not 26_400_000_000 < mx.get_active_memory() < 26_900_000_000:
         raise MemoryError(
             f"Unexpected oQ4e shard size {mx.get_active_memory():,} bytes"
         )
@@ -154,7 +157,7 @@ def _step(
 ) -> int:
     language = model.language_model
     decoder = language.model
-    h = decoder.embed_tokens(mx.array([tokens]))
+    h = decoder.embed(mx.array([tokens]))
     streams = mx.broadcast_to(
         h[:, :, None, :], (*h.shape[:2], decoder.num_streams, h.shape[-1])
     )
@@ -170,7 +173,7 @@ def _step(
     gathered = mx.distributed.all_gather(streams, group=group)
     mx.eval(gathered)
     hidden = decoder.wide_residual_readout(gathered[-1:, -1:], decoder.norm)
-    logits = language.lm_head(hidden.astype(mx.float32))
+    logits = language.project(hidden, prefill=False)
     if not mx.all(mx.isfinite(logits)).item():
         raise ValueError("Non-finite logits")
     result = mx.distributed.all_gather(mx.argmax(logits, axis=-1), group=group)
@@ -207,8 +210,8 @@ def main() -> None:
     print(f"Rank {options.rank}, {len(tokens)} prompt tokens", flush=True)
     group = None if options.load_only else _ring(options)
     _check_memory(swapouts)
-    model, planned = _plan(options.model, options.rank)
-    if not 27_000_000_000 < planned < 28_000_000_000:
+    model, planned = _plan(options.model, options.rank, group)
+    if not 26_400_000_000 < planned < 26_900_000_000:
         raise MemoryError(f"Unexpected oQ4e shard size {planned:,} bytes")
     # Cap MLX wiring to the local weights plus 600 MB of workspace. Stay
     # within Apple's device recommendation and leave system settings alone.
