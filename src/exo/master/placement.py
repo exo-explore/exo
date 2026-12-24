@@ -7,6 +7,7 @@ from typing import Sequence
 
 from exo.master.placement_utils import (
     Cycle,
+    balanced_stage_bytes,
     filter_cycles_by_memory,
     get_mlx_jaccl_coordinators,
     get_mlx_jaccl_devices_matrix,
@@ -63,6 +64,7 @@ from exo.shared.types.worker.runners import (
     ShardAssignments,
 )
 from exo.shared.types.worker.shards import (
+    PipelineShardMetadata,
     Sharding,
     ShardMetadata,
     TensorShardMetadata,
@@ -210,6 +212,16 @@ def shard_beyond_memory(
         if usage is None:
             return f"Waiting for {name} to report its memory"
         shard = shard_assignments.runner_to_shard[runner_id]
+        if (
+            isinstance(shard, PipelineShardMetadata)
+            and balanced_stage_bytes(shard.model_card, shard.world_size) is not None
+        ):
+            layers = shard.model_card.n_layers // shard.world_size
+            if (
+                shard.start_layer != shard.device_rank * layers
+                or shard.end_layer != (shard.device_rank + 1) * layers
+            ):
+                return f"{shard.model_card.model_id} needs {layers} layers per stage"
         share = Memory.from_bytes(shard_bytes(shard))
         if share > usage.ram_available:
             return (
@@ -252,6 +264,10 @@ def shard_bytes(shard: ShardMetadata) -> int:
     storage = shard.model_card.resident_size.in_bytes
     if isinstance(shard, TensorShardMetadata):
         return storage // shard.world_size
+    if isinstance(shard, PipelineShardMetadata):
+        budget = balanced_stage_bytes(shard.model_card, shard.world_size)
+        if budget is not None:
+            return budget
     if shard.n_layers == 0:
         return storage
     return storage * (shard.end_layer - shard.start_layer) // shard.n_layers
@@ -397,6 +413,21 @@ def place_instance(
         for model_id, error in placement_rules.pipeline_unsupported_model_ids:
             if request.model_card.model_id == ModelId(model_id):
                 raise ValueError(error)
+        if placement_rules.balanced_pipeline is not None:
+            cycles_with_sufficient_memory = [
+                cycle
+                for cycle in cycles_with_sufficient_memory
+                if (budget := balanced_stage_bytes(request.model_card, len(cycle)))
+                is None
+                or all(
+                    node_memory[node].ram_available.in_bytes >= budget for node in cycle
+                )
+            ]
+            if not cycles_with_sufficient_memory:
+                raise ValueError(
+                    f"Not enough memory: {request.model_card.model_id} needs "
+                    f"{placement_rules.balanced_pipeline.stage_bytes:,} available bytes per stage"
+                )
     if (
         request.sharding == Sharding.Pipeline
         and placement_rules.multi_node_pipeline_error is not None

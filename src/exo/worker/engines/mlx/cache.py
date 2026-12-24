@@ -213,10 +213,25 @@ class KVPrefixCache:
         ssm_snapshots: list[CacheSnapshot] | None = None,
         media_regions: list["MediaRegion"] | None = None,
         prefill_tps: float = 0.0,
+        *,
+        rollback_only: bool = False,
+        replace_index: int | None = None,
     ):
         """Add a new cache entry. Evicts LRU entries if memory is high or the cache is full."""
+        if rollback_only:
+            if not ssm_snapshots or not ssm_snapshots[-1].token_count:
+                return
+            # Replace the old rollback point instead of accumulating one copy
+            # of every recurrent state for each request sharing the prefix.
+            ssm_snapshots = ssm_snapshots[-1:]
+        if replace_index is not None:
+            self._remove_entry(replace_index)
         entry_bytes = _entry_nbytes(cache, ssm_snapshots)
         self._evict_if_needed(entry_bytes)
+        # Eviction stops at an empty cache. The entry itself may be too
+        # large on one rank, so ask all ranks before retaining the first one.
+        if rollback_only and not self.caches and self._over_limit(entry_bytes):
+            return
         self.prompts.append(prompt_tokens)
         self.caches.append(deepcopy(cache))
         self._snapshots.append(ssm_snapshots)
@@ -276,6 +291,8 @@ class KVPrefixCache:
         model: Model,
         prompt_tokens: mx.array,
         media_regions: list["MediaRegion"] | None = None,
+        *,
+        replay_tokens: int = 0,
     ) -> tuple[KVCacheType, mx.array, int | None, bool]:
         """Get KV cache for prompt, returning remaining tokens to prefill.
 
@@ -310,6 +327,17 @@ class KVPrefixCache:
                     self._media_regions[i],
                     query_regions,
                 )
+            if replay_tokens:
+                # A shorter prompt can end exactly at the previous snapshot.
+                # Choose the longest usable point that still leaves the
+                # decoder its replay suffix, even if another entry matches more.
+                target = min(length, max_length - replay_tokens)
+                if target > best_length:
+                    position, _ = self._get_snapshot(i, target)
+                    if position > best_length:
+                        best_index, best_length = i, position
+                        is_exact = length == max_length
+                continue
             if length >= max_length - 1:
                 best_index, best_length = i, length
                 is_exact = True
@@ -386,6 +414,15 @@ class KVPrefixCache:
 
         return match_length
 
+    def _remove_entry(self, index: int) -> None:
+        self.prompts.pop(index)
+        self.caches.pop(index)
+        self._snapshots.pop(index)
+        self._media_regions.pop(index)
+        self._last_used.pop(index)
+        self._entry_bytes.pop(index)
+        self.prefill_tps.pop(index)
+
     def _evict_if_needed(self, incoming_bytes: int = 0):
         """Evict least recently used entries while memory usage is high, or while adding
         an entry of incoming_bytes would take the cache over its size limits."""
@@ -397,13 +434,7 @@ class KVPrefixCache:
         while len(self.caches) > 0 and self._over_limit(incoming_bytes):
             lru_index = self._last_used.index(min(self._last_used))
             evicted_tokens = len(self.prompts[lru_index])
-            self.prompts.pop(lru_index)
-            self.caches.pop(lru_index)
-            self._snapshots.pop(lru_index)
-            self._media_regions.pop(lru_index)
-            self._last_used.pop(lru_index)
-            self._entry_bytes.pop(lru_index)
-            self.prefill_tps.pop(lru_index)
+            self._remove_entry(lru_index)
 
             evicted_any = True
             logger.info(f"KV cache evicted LRU entry ({evicted_tokens} tokens)")
@@ -413,11 +444,12 @@ class KVPrefixCache:
             mx.clear_cache()
 
     def _over_limit(self, incoming_bytes: int) -> bool:
-        # The same on every rank: they all hold the same entries
-        if len(self.caches) >= _MAX_ENTRIES:
-            return True
-
-        over_budget = sum(self._entry_bytes) + incoming_bytes > _MAX_BYTES
+        # Entry and byte limits are set by each node's environment. Even a
+        # rank configured to retain zero entries must join the collective.
+        over_budget = (
+            len(self.caches) >= _MAX_ENTRIES
+            or sum(self._entry_bytes) + incoming_bytes > _MAX_BYTES
+        )
         local_pressure: float = get_memory_used_percentage()
         if self._group is None:
             return over_budget or local_pressure > _MEMORY_THRESHOLD

@@ -33,6 +33,17 @@ class AddedEosTokens:
 
 @final
 @dataclass(frozen=True)
+class BalancedPipeline:
+    """A checkpoint with equal layer counts and a known budget per stage."""
+
+    model_id: str
+    stages: int
+    layers_per_stage: int
+    stage_bytes: int
+
+
+@final
+@dataclass(frozen=True)
 class PlacementRules:
     """Constraints the master applies when placing an instance of the family."""
 
@@ -47,6 +58,9 @@ class PlacementRules:
     multi_node_pipeline_error: str | None = None
     # Checkpoints that can't run pipeline-parallel at all: (model id, error message).
     pipeline_unsupported_model_ids: tuple[tuple[str, str], ...] = ()
+    # A proportional split can move a large expert layer onto a node that only
+    # has room for an average layer. Apply the budget only to this exact layout.
+    balanced_pipeline: BalancedPipeline | None = None
 
 
 @final

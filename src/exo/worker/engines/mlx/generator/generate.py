@@ -599,13 +599,23 @@ def mlx_generate(
     prefix_hit_length = 0
     matched_index: int | None = None
     is_exact_hit = False
+    rollback_only = False
     if kv_prefix_cache is None:
         caches = make_kv_cache(model=model)
         prompt_tokens = all_prompt_tokens
     else:
+        architecture = architecture_for_model(model)
+        rollback_only = (
+            architecture is not None
+            and architecture.pipeline_prefill_limit is not None
+            and _has_pipeline_communication_layer(model)
+        )
         caches, prompt_tokens, matched_index, is_exact_hit = (
             kv_prefix_cache.get_kv_cache(
-                model, all_prompt_tokens, media_regions=media_regions
+                model,
+                all_prompt_tokens,
+                media_regions=media_regions,
+                replay_tokens=2 if rollback_only else 0,
             )
         )
         prefix_hit_length = len(all_prompt_tokens) - len(prompt_tokens)
@@ -702,8 +712,10 @@ def mlx_generate(
             if len(all_prompt_tokens) > 0
             else 0.0
         )
-        if matched_index is not None and (
-            prefix_hit_length >= min_prefix_hit_length
+        if (
+            not rollback_only
+            and matched_index is not None
+            and prefix_hit_length >= min_prefix_hit_length
             and hit_ratio >= _MIN_PREFIX_HIT_RATIO_TO_UPDATE
         ):
             kv_prefix_cache.update_kv_cache(
@@ -722,6 +734,8 @@ def mlx_generate(
                 cache_snapshots,
                 media_regions=media_regions,
                 prefill_tps=prefill_tps,
+                rollback_only=rollback_only,
+                replace_index=matched_index if rollback_only else None,
             )
 
     # stream_generate starts from the last token

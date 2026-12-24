@@ -5,7 +5,12 @@ from collections.abc import Mapping
 
 import pytest
 
-from exo.master.placement import place_instance, shard_bytes, usable_memory
+from exo.master.placement import (
+    place_instance,
+    shard_beyond_memory,
+    shard_bytes,
+    usable_memory,
+)
 from exo.master.tests.conftest import create_node_network, create_socket_connection
 from exo.shared.models.model_cards import ModelCard, ModelId, ModelTask
 from exo.shared.topology import Topology
@@ -98,6 +103,62 @@ def _share_gb(instance: Instance) -> dict[NodeId, float]:
         node_id: shard_bytes(assignments.runner_to_shard[runner_id]) / GB
         for node_id, runner_id in assignments.node_to_runner.items()
     }
+
+
+def _nano() -> ModelCard:
+    return _model(58_436_220_163 / GB).model_copy(
+        update={
+            "model_id": ModelId(
+                "mlx-community/NemoChonk-Nano-95B-A7B-Preview-oQ4e-mtp"
+            ),
+            "model_type": "mistral_large5",
+            "memory_size": Memory.from_bytes(53_281_895_292),
+            "supports_tensor": False,
+        }
+    )
+
+
+def test_nano_pair_budgets_both_stages_and_rechecks_on_launch() -> None:
+    a, b = NodeId(), NodeId()
+    budget = 26_640_950_724 + 65_792 * 5120 + 600_000_000
+    available = {a: _memory(budget / GB), b: _memory(30)}
+    instance = _place(_nano(), _connected([a, b]), available, Sharding.Pipeline)
+    plan = instance.shard_assignments
+    assert sorted(
+        (s.start_layer, s.end_layer) for s in plan.runner_to_shard.values()
+    ) == [(0, 20), (20, 40)]
+    assert {shard_bytes(s) for s in plan.runner_to_shard.values()} == {budget}
+    assert shard_beyond_memory(plan, available, {}) is None
+    below = {**available, a: _memory((budget - 1) / GB)}
+    assert shard_beyond_memory(plan, below, {}) is not None
+    with pytest.raises(ValueError, match="available bytes per stage"):
+        _place(_nano(), _connected([a, b]), below, Sharding.Pipeline)
+    moved = {
+        rid: shard.model_copy(
+            update={"end_layer": 19} if shard.device_rank == 0 else {"start_layer": 19}
+        )
+        for rid, shard in plan.runner_to_shard.items()
+    }
+    reason = shard_beyond_memory(
+        plan.model_copy(update={"runner_to_shard": moved}), available, {}
+    )
+    assert reason and "20 layers" in reason
+
+
+def test_nano_pair_filters_gpu_limited_nodes_before_cycle_selection() -> None:
+    a, b, c = NodeId(), NodeId(), NodeId()
+    available = {a: _memory(33, 25), b: _memory(32), c: _memory(26)}
+    instance = _place(_nano(), _connected([a, b, c]), available, Sharding.Pipeline)
+    assert set(instance.shard_assignments.node_to_runner) == {b, c}
+
+
+def test_nano_budget_does_not_apply_to_other_checkpoints() -> None:
+    card = _model(10).model_copy(update={"model_type": "mistral_large5"})
+    a, b = NodeId(), NodeId()
+    instance = _place(
+        card, _connected([a, b]), {a: _memory(6), b: _memory(14)}, Sharding.Pipeline
+    )
+    assert _share_gb(instance) == {a: 3, b: 7}
 
 
 def test_tensor_sharding_is_refused_when_a_node_cannot_hold_its_share() -> None:

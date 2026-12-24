@@ -79,7 +79,7 @@ _ARGS = TextArgs(
 )
 
 
-def _tiny(quantized: bool = False) -> Model:
+def tiny_model(quantized: bool = False) -> Model:
     mx.random.seed(11)
     model = Model(ModelArgs(model_type="mistral_large5", text_config=_ARGS))
     if quantized:
@@ -99,7 +99,7 @@ def _tiny(quantized: bool = False) -> Model:
 
 def test_registry_and_text_parameters() -> None:
     assert get_model_classes({"model_type": "mistral_large5"}) == (Model, ModelArgs)
-    model = _tiny()
+    model = tiny_model()
     architecture = architecture_for_model(model)
     assert architecture is not None and not architecture.batched_generation
     assert architecture.tensor_parallel is None
@@ -149,7 +149,7 @@ def test_delta_product_against_sequential_rank_one_updates() -> None:
 
 
 def test_causal_prefill_matches_token_steps_across_sparse_threshold() -> None:
-    model = _tiny()
+    model = tiny_model()
     tokens = mx.array([[2, 57, 8, 4, 89, 32, 15]])
     expected = model(tokens)
     cache = model.make_cache()
@@ -159,7 +159,9 @@ def test_causal_prefill_matches_token_steps_across_sparse_threshold() -> None:
 
 def _shard(rank: int, quantized: bool, path: Path | None = None) -> Model:
     model = (
-        _tiny(quantized) if path is None else load_stage(path, rank * 2, rank * 2 + 2)
+        tiny_model(quantized)
+        if path is None
+        else load_stage(path, rank * 2, rank * 2 + 2)
     )
     card = ModelCard(
         model_id=ModelId("test/mistral-large5"),
@@ -220,7 +222,7 @@ def test_stage_ownership_and_strict_loading(
 ) -> None:
     assert pipeline_loader_for("mistral_large5") is load_stage
     assert pipeline_loader_for(None) is None
-    reference = _tiny(True)
+    reference = tiny_model(True)
     _checkpoint(tmp_path, reference, True)
     start = rank * 2
     # The stage must not even open this other rank's layer-only file.
@@ -274,7 +276,7 @@ def test_pipeline_split_matches_whole_model(
     monkeypatch: pytest.MonkeyPatch, quantized: bool, local: bool, tmp_path: Path
 ) -> None:
     """Real EXO slicing, wrappers and caches. Only the wire is replaced."""
-    reference = _tiny(quantized)
+    reference = tiny_model(quantized)
     cache = reference.make_cache()
     # pipeline_auto_parallel patches __call__ on the class for the worker lifetime.
     monkeypatch.setattr(Model, "__call__", Model.__call__)
@@ -356,7 +358,7 @@ def test_ranks_share_only_next_token_logits_during_decode(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     group = mx.distributed.init()
-    first, last = _tiny(True).language_model, _tiny(True).language_model
+    first, last = tiny_model(True).language_model, tiny_model(True).language_model
     h = mx.random.normal((1, 3, 64))
     expected = last.project(h, prefill=False)[:, -1:]
     first.assign_endpoints(0, 2, group)
