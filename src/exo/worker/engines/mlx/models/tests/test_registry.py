@@ -245,6 +245,7 @@ def _mlx_lm_model_classes() -> dict[str, type]:
         "nemotron_h_omni",
         "inkling_mm_model",
         "hy_v3",
+        "mistral_large5",
     ):
         assert model_type not in classes
         classes[model_type] = registry.get_model_classes({"model_type": model_type})[0]

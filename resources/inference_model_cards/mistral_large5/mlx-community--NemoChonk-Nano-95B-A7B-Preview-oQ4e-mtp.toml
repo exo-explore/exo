@@ -1,0 +1,20 @@
+model_id = "mlx-community/NemoChonk-Nano-95B-A7B-Preview-oQ4e-mtp"
+n_layers = 40
+hidden_size = 3072
+num_key_value_heads = 1
+supports_tensor = false
+tasks = ["TextGeneration"]
+family = "mistral_large5"
+model_type = "mistral_large5"
+quantization = "oQ4e"
+base_model = "NemoChonk Nano 95B A7B Preview"
+capabilities = ["text", "thinking"]
+context_length = 1048576
+backends = ["MlxMetal"]
+trust_remote_code = false
+
+# The text decoder skips vision, projector and speculative prediction weights.
+[storage_size]
+in_bytes = 58436220163
+[memory_size]
+in_bytes = 53281895292
