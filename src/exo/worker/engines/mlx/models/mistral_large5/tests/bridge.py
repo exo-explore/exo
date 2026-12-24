@@ -9,6 +9,7 @@ The full exo worker test lives in test_model.py.
 """
 
 import argparse
+import gc
 import json
 import os
 import re
@@ -20,6 +21,7 @@ from ipaddress import IPv4Address
 from pathlib import Path
 
 import mlx.core as mx
+from mlx_lm.tokenizer_utils import TokenizerWrapper
 from mlx_lm.tokenizer_utils import load as load_tokenizer
 from mlx_lm.utils import load_model
 
@@ -106,10 +108,16 @@ def _load(options: Options, swapouts: int) -> Model:
     start = 20 * options.rank
     decoder = loaded.language_model.model
     decoder.layers = decoder.layers[start : start + 20]
+    # Discard the other rank's lazy load graph before evaluating this rank.
+    gc.collect()
+    mx.clear_cache()
     for i, layer in enumerate(loaded.layers, start):
         _check_memory(swapouts)
         mx.eval(layer.parameters())
+        gc.collect()
         mx.clear_cache()
+        time.sleep(0.15)
+        _check_memory(swapouts)
         if (i + 1) % 5 == 0:
             print(
                 f"Through layer {i}, MLX active {mx.get_active_memory():,} bytes",
@@ -164,7 +172,7 @@ def main() -> None:
     options = parser.parse_args(namespace=Options())
     signal.alarm(360)
     os.environ["HF_HUB_OFFLINE"] = "1"
-    mx.set_cache_limit(256 * 1024 * 1024)
+    mx.set_cache_limit(64 * 1024 * 1024)
     swapouts = _check_memory(required=28_500_000_000)
     tokenizer = load_tokenizer(
         options.model, {"trust_remote_code": False, "local_files_only": True}
@@ -180,6 +188,24 @@ def main() -> None:
         raise ValueError("Unexpected prompt size")
     print(f"Rank {options.rank}, {len(tokens)} prompt tokens, connecting", flush=True)
     group = _ring(options)
+    # Match exo's set_wired_limit_for_model. This is per-process MLX state.
+    recommended = int(mx.device_info()["max_recommended_working_set_size"])
+    print(f"Recommended working set {recommended:,} bytes", flush=True)
+    previous = mx.set_wired_limit(recommended)
+    try:
+        _generate(options, swapouts, group, tokens, tokenizer)
+    finally:
+        mx.synchronize()
+        mx.set_wired_limit(previous)
+
+
+def _generate(
+    options: Options,
+    swapouts: int,
+    group: mx.distributed.Group,
+    tokens: list[int],
+    tokenizer: TokenizerWrapper,
+) -> None:
     model = _load(options, swapouts)
     cache = model.make_cache()
     generated: list[int] = []
