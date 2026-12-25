@@ -70,7 +70,7 @@ FAMILY = ModelFamily(
             model_class=Qwen3VLModel,
             tensor_parallel=QwenShardingStrategy,
         ),
-        # Qwen3.8-Flash-Next
+        # Qwen3.8-Flash-Next and Qwen4
         Architecture(
             model_type="qwen4_exp",
             model_class=Qwen4ExpModel,
@@ -83,13 +83,15 @@ FAMILY = ModelFamily(
             batched_generation=False,
         ),
     ),
-    # mlx-lm has no qwen4_exp: the model is in this folder's qwen4_exp.py
-    model_classes=(
+    # mlx-lm has no qwen4_exp: the model is in this folder's qwen4_exp.py. Qwen4
+    # (qwen4_moe) is the same architecture in another size.
+    model_classes=tuple(
         ModelClasses(
-            model_type="qwen4_exp",
+            model_type=model_type,
             model_class=Qwen4ExpModel,
             model_args_class=Qwen4ExpModelArgs,
-        ),
+        )
+        for model_type in ("qwen4_exp", "qwen4_moe")
     ),
     # Qwen3.8's template rejects reasoning_effort values other than xhigh/medium/low
     reasoning_effort_hook=REASONING_EFFORT_HOOK,
