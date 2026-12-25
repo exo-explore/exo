@@ -15,6 +15,7 @@ from exo.shared.types.text_generation import (
     ReasoningEffort,
     TextGenerationTaskParams,
 )
+from exo.worker.engines.mlx.models.qwen3.reasoning import HOOK
 from exo.worker.engines.mlx.utils_mlx import apply_chat_template
 
 TEMPLATE = (
@@ -106,3 +107,30 @@ def test_the_template_rejects_unmapped_efforts() -> None:
     """Without the mapping, "high" reaches the template and raises (the bug it fixes)."""
     with pytest.raises(ValueError, match="Unexpected reasoning effort high"):
         _render("some-org/other-model-using-this-template", "high", True)
+
+
+@pytest.mark.parametrize(
+    ("effort", "expected"),
+    [
+        (None, None),
+        ("minimal", "low"),
+        ("low", "low"),
+        ("medium", "high"),
+        ("high", "high"),
+        ("xhigh", "xhigh"),
+    ],
+)
+def test_qwen4_gets_only_the_efforts_its_template_accepts(
+    effort: ReasoningEffort | None, expected: str | None
+) -> None:
+    params = TextGenerationTaskParams(
+        model=ModelId("mlx-community/Qwen4-35B-A3B-4bit"),
+        input=[InputMessage(role="user", content=InputMessageContent("hi"))],
+        reasoning_effort=effort,
+        enable_thinking=True,
+    )
+    assert HOOK.applies_to(params)
+    assert HOOK.template_effort(params) == expected
+    # With thinking off the template rejects every effort
+    off = params.model_copy(update={"enable_thinking": False})
+    assert HOOK.template_effort(off) is None

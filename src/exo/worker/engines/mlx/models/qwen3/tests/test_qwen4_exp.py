@@ -303,6 +303,30 @@ def test_sanitize_maps_the_official_layout(tmp_path: Path) -> None:
         model.sanitize(official)
 
 
+def test_sanitize_maps_the_mlx_lm_layout() -> None:
+    model = _tiny_model()
+    flat = dict(tree_flatten(model.parameters()))
+    stored: dict[str, mx.array] = {}
+    for name, value in flat.items():
+        if name.endswith(".block_inject_weight"):
+            continue
+        # linear_attn.norm is a plain weight, every other norm a 1 + w gain
+        if "norm" in name.split(".")[-2] and ".linear_attn." not in name:
+            value = value + 1.0
+        if name.endswith("_hyper_connection.input_mix_weight_down"):
+            inject = name.replace("input_mix_weight_down", "block_inject_weight")
+            value = mx.concatenate([value, flat[inject]])
+        stored[name.removeprefix("language_model.")] = value
+    table = "model.layers.1.ple.ple_embedding.ngram_embedding"
+    stored[f"{table}.0.weight"] = mx.zeros((4, 4))
+    stored["model.vision_tower.blocks.0.attn.qkv.weight"] = mx.zeros((4, 4))
+
+    sanitized = model.sanitize(stored)
+    assert set(sanitized) == set(flat)
+    for name, value in sanitized.items():
+        assert mx.allclose(value, flat[name], atol=1e-6), name
+
+
 def test_every_parameter_is_a_checkpoint_tensor() -> None:
     """The mlx-community 4-bit layout: quantising the model gives the same tensor names
     as the conversion (no parameter is left to its initial value by a strict=False load)."""

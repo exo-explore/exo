@@ -421,7 +421,7 @@ class NGramHasher:
 
 
 _SHARD_KEY = re.compile(
-    r"^(?P<prefix>.*\.ple\.ple_embedding\.ngram_embedding)\.(?:shards\.|shard_)"
+    r"^(?P<prefix>.*\.ple\.ple_embedding\.ngram_embedding)\.(?:shards\.|shard_|)"
     r"(?P<shard>\d+)\.(?P<name>weight|scales|biases)$"
 )
 _FLOAT_DTYPES: dict[str, np.dtype[np.generic]] = {
@@ -597,7 +597,9 @@ class NGramEmbedding(nn.Module):
         return self._table
 
     def attach(self, table: NGramTable) -> None:
-        if table.rows != self.hasher.rows or table.width != self.width:
+        # One table per head (mlx-lm) leaves out the padding rows, which no id reaches
+        rows = (self.hasher.rows, sum(cast(list[int], self.hasher.sizes.tolist())))
+        if table.rows not in rows or table.width != self.width:
             raise ValueError(
                 f"qwen4_exp: the n-gram table has {table.rows} rows of width "
                 f"{table.width}, the config gives {self.hasher.rows} of {self.width}"
@@ -1072,9 +1074,28 @@ def _rename(key: str) -> str:
     return "language_model.model." + key.removeprefix("model.")
 
 
-_DROPPED_PREFIXES = ("vision_tower.", "model.visual.", "visual.", "mtp.")
+_DROPPED_PREFIXES = (
+    "vision_tower.",
+    "model.vision_tower.",
+    "model.visual.",
+    "visual.",
+    "mtp.",
+)
 _PER_EXPERT_KEY = re.compile(
     r"^(?P<mlp>.*\.mlp)\.experts\.(?P<expert>\d+)\.(?P<proj>gate_proj|up_proj|down_proj)\.weight$"
+)
+# Upstream mlx-lm's Qwen4 conversions: one n-gram table per hash head, norm gains stored as
+# 1 + w, and each block_inject_weight appended to its input_mix_weight_down as last rows.
+_MLX_LM_KEY = re.compile(r"\.ngram_embedding\.\d+\.weight$")
+_MLX_LM_GAINS = (
+    ".q_norm.weight",
+    ".k_norm.weight",
+    ".q_layernorm.weight",
+    ".k_layernorm.weight",
+    ".hc_norm.weight",
+    ".norm_key.weight",
+    ".norm_query.weight",
+    ".norm_conv.weight",
 )
 _HASH_BUFFERS = ("layer_multipliers", "ngram_heads_vocab_sizes", "ngram_heads_offsets")
 
@@ -1158,6 +1179,7 @@ class Model(nn.Module):
         out: dict[str, mx.array] = {}
         hash_buffers: dict[tuple[int, str], list[int]] = {}
         per_expert: dict[tuple[str, str], dict[int, mx.array]] = {}
+        from_mlx_lm = any(_MLX_LM_KEY.search(key) for key in weights)
         for key, value in weights.items():
             if key.startswith(_DROPPED_PREFIXES) or ".mtp." in key:
                 continue
@@ -1197,6 +1219,14 @@ class Model(nn.Module):
                 and value.shape[1] == 1
             ):
                 value = value.swapaxes(1, 2)
+            if from_mlx_lm:
+                if name.endswith(_MLX_LM_GAINS):
+                    value = value.astype(mx.float32) - 1.0
+                elif "_hyper_connection.input_mix_weight_down." in name:
+                    inject = name.replace(
+                        "input_mix_weight_down", "block_inject_weight"
+                    )
+                    value, out[inject] = mx.split(value, [text_args.hc_lowrank])
             out[name] = value
         for (mlp, proj), experts in per_expert.items():
             stacked = [experts[index] for index in sorted(experts)]
