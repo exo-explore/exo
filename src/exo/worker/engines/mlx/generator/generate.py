@@ -250,6 +250,12 @@ def pipeline_parallel_prefill(
                     distributed_prompt_progress_callback()
 
                 flush_prefill_sends()
+                # Release Metal buffers cached by this chunk before the next
+                # one allocates its own. Without this, wired memory grows
+                # with prompt length and long prefills swap even though the
+                # live KV cache fits (mlx_lm's generate_step clears per step
+                # for the same reason).
+                mx.clear_cache()
 
                 prompt_progress_callback(processed, total)
 
