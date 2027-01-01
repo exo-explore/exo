@@ -1886,14 +1886,7 @@
     });
 
     if (!response.ok) {
-      let message = `Failed to add model (${response.status}: ${response.statusText})`;
-      try {
-        const err = await response.json();
-        if (err.detail) message = err.detail;
-      } catch {
-        // use default message
-      }
-      throw new Error(message);
+      throw new Error(await readApiErrorMessage(response));
     }
 
     await fetchModels();
